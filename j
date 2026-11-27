@@ -304,8 +304,8 @@ local function isNPCAlive(npc)
 end
 
 -- Offset vertical (studs en Y) segun el sufijo del nombre del NPC:
---   *Rex    -> 15 studs por encima
---   *Raptor / *Carno / *Spino -> 5 studs por encima
+--   *Rex    -> 10 studs por encima
+--   *Raptor / *Carno / *Spino -> 8 studs por encima
 --   resto   -> 0 (ir al centro normal del NPC)
 -- La comparacion es insensible a mayusculas (p.ej. "Adventuraptor"
 -- termina en "raptor" y cuenta como Raptor).
@@ -315,11 +315,11 @@ local function getNPCVerticalOffset(npc)
 	end
 	local name = string.lower(npc.Name)
 	if string.match(name, "rex$") then
-		return 15
+		return 10
 	elseif string.match(name, "raptor$")
 		or string.match(name, "carno$")
 		or string.match(name, "spino$") then
-		return 5
+		return 8
 	end
 	return 0
 end
