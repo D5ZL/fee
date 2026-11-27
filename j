@@ -34,6 +34,11 @@
 	                          atacante a < 30 studs -> retarget a NPC FUERA del
 	                          radio; si no hay NPC seguro, hover 20 studs
 	                          encima del atacante 3s
+	 - Hazard Dodge ........ esquiva los 6 peligros que caen del cielo (pillar,
+	                          pillarRainbow, icicle, meteor, lightning, missile)
+	                          via DungeonRemote: si el impacto cae a < 5 studs
+	                          del jugador, tras 1.5s el objetivo sube +10 studs
+	                          de Y durante 2s mientras sigue atacando NPCs
 	 - Auto Recoger ........ escaneo y activacion de ProximityPrompts
 	 - Detector de Areas .. localiza al jugador dentro de DungeonMap.<Mapa>.Areas
 	 - Progresion .......... al resolver todos los prompts, va al centro del
@@ -91,6 +96,15 @@ local CONFIG = {
 	                              -- duracion de la ventana de peligro del retarget
 	DODGE_COOLDOWN = 1,          -- segundos minimos entre dodges
 	DODGE_POLL_INTERVAL = 0.2,  -- sondeo de respaldo de animaciones en curso
+	-- Hazard Dodge (peligros que caen del cielo via DungeonRemote)
+	HAZARD_STYLES = {         -- estilos de hazard que se esquivan
+		"pillar", "pillarRainbow", "icicle", "meteor", "lightning", "missile",
+	},
+	HAZARD_RADIUS = 5,         -- studs: radio de deteccion alrededor del punto
+	                           -- de impacto del hazard (plano horizontal XZ)
+	HAZARD_DELAY = 1.5,        -- segundos desde la deteccion hasta subir
+	HAZARD_OFFSET_Y = 10,      -- studs que sube el objetivo en el eje Y
+	HAZARD_DURATION = 2,       -- segundos que dura el offset de Y
 	-- Auto Carry (solicitar carry al amigo seleccionado en la UI)
 	CARRY_HEIGHT = 30,          -- studs por encima del amigo donde se coloca
 	                              -- el jugador antes de pedir el carry
@@ -409,7 +423,8 @@ local function autoEquipSkillTool(char, humanoid)
 	return tool
 end
 
--- Bucle de cast: siempre activo mientras autoSkillEnabled sea true.
+-- Bucle de cast: SIEMPRE activo (no hay toggle, el auto skill corre
+-- incondicionalmente mientras el jugador viva).
 -- Sobrevive a la muerte/respawn (re-equipa la tool tras reaparecer porque
 -- las tools vuelven al Backpack al morir).
 task.spawn(function()
@@ -689,6 +704,121 @@ task.spawn(function()
 				end
 			end
 		end
+	end
+end)
+
+-- ==================== Hazard Dodge (peligros que caen del cielo) ====================
+-- OBJETIVO: esquivar automaticamente los 6 hazards ambientales que caen del
+-- cielo en los dungeons (City, Neon, etc.), detectandolos por el mismo
+-- canal que usa el juego para reproducir sus efectos (el RemoteEvent
+-- DungeonRemote de ReplicatedStorage, que DungeonThemeFX tambien escucha).
+--
+-- ESTRUCTURA DEL PAYLOAD (tabla enviada por DungeonRemote):
+--   t     -> "fall" | "beam" (los hazards del cielo son de estos 2 tipos)
+--   style -> "pillar" | "pillarRainbow" | "icicle" | "meteor" |
+--            "lightning" | "missile"
+--   p     -> Vector3 con la posicion de impacto en el suelo
+--
+-- COMO FUNCIONA:
+--  1. Al recibir un evento fall/beam con uno de los 6 estilos, se comprueba
+--     si el jugador esta a menos de HAZARD_RADIUS (5) studs del punto de
+--     impacto en el plano HORIZONTAL (XZ): el hazard cae verticalmente
+--     sobre p, asi que la altura actual del jugador no importa.
+--  2. Si esta en riesgo, se espera HAZARD_DELAY (1.5s) desde la deteccion
+--     (el jugador sigue moviendose/atacando con normalidad durante la espera).
+--  3. Pasado el delay se abre una ventana de HAZARD_DURATION (2s) en la que
+--     el objetivo del auto path se desplaza HAZARD_OFFSET_Y (10) studs hacia
+--     arriba: el jugador sigue yendo a por los NPCs pero atacandolos desde
+--     10 studs por encima de donde normalmente estaria.
+--  4. Al expirar la ventana, el objetivo vuelve a su Y normal y el jugador
+--     desciende solo, hasta que se detecte otro hazard.
+
+local hazardState = {
+	active = false,  -- true durante la ventana de esquive (2s)
+	endsAt = 0,      -- timestamp (os.clock) del fin de la ventana
+}
+
+-- Set de estilos que se esquivan (para busqueda O(1))
+local HAZARD_STYLE_SET = {}
+for _, style in ipairs(CONFIG.HAZARD_STYLES) do
+	HAZARD_STYLE_SET[style] = true
+end
+
+-- Reaccion a un evento de DungeonRemote. Solo actua con los hazards del
+-- cielo (t = fall/beam) de los 6 estilos configurados.
+local function onHazardEvent(payload)
+	if not enabled then
+		return
+	end
+	if type(payload) ~= "table" then
+		return
+	end
+	local hazardType = payload.t
+	if hazardType ~= "fall" and hazardType ~= "beam" then
+		return
+	end
+	if not HAZARD_STYLE_SET[payload.style] then
+		return
+	end
+
+	local impactPos = payload.p
+	if typeof(impactPos) ~= "Vector3" then
+		return
+	end
+
+	local char = LocalPlayer.Character
+	local hrp = char and char:FindFirstChild("HumanoidRootPart")
+	if not hrp then
+		return
+	end
+
+	-- Distancia en el plano horizontal (XZ): el hazard cae verticalmente
+	-- sobre el punto de impacto, por lo que la Y del jugador no cuenta
+	local flatDist = (Vector3.new(hrp.Position.X - impactPos.X, 0,
+		hrp.Position.Z - impactPos.Z)).Magnitude
+	if flatDist > CONFIG.HAZARD_RADIUS then
+		return
+	end
+
+	print("[NPCPath] Hazard detectado (" .. tostring(payload.style)
+		.. ") a " .. string.format("%.1f", flatDist)
+		.. " studs: esquive en " .. tostring(CONFIG.HAZARD_DELAY) .. "s")
+
+	-- Esperar HAZARD_DELAY desde la deteccion y abrir la ventana de esquive
+	-- de HAZARD_DURATION segundos. Durante la espera el jugador sigue con
+	-- el auto path normal (no se congela ni se detiene).
+	task.delay(CONFIG.HAZARD_DELAY, function()
+		if not enabled then
+			return
+		end
+		local char2 = LocalPlayer.Character
+		local hrp2 = char2 and char2:FindFirstChild("HumanoidRootPart")
+		if not hrp2 then
+			return
+		end
+
+		-- Si llega otro hazard mientras la ventana esta abierta, se refresca
+		-- el fin de la ventana (nunca se apilan offsets: siempre es +10 Y)
+		hazardState.active = true
+		hazardState.endsAt = os.clock() + CONFIG.HAZARD_DURATION
+		print("[NPCPath] Hazard dodge activo: +" .. tostring(CONFIG.HAZARD_OFFSET_Y)
+			.. " studs Y durante " .. tostring(CONFIG.HAZARD_DURATION) .. "s")
+	end)
+end
+
+-- Conectar al DungeonRemote de ReplicatedStorage. Puede replicar tarde al
+-- cliente, asi que se reintenta cada segundo hasta encontrarlo (una sola
+-- conexion, igual que DungeonThemeFX: varios listeners pueden convivir en
+-- el mismo RemoteEvent sin interferirse).
+task.spawn(function()
+	local ReplicatedStorage = game:GetService("ReplicatedStorage")
+	while true do
+		local remote = ReplicatedStorage:FindFirstChild("DungeonRemote")
+		if remote then
+			remote.OnClientEvent:Connect(onHazardEvent)
+			break
+		end
+		task.wait(1)
 	end
 end)
 
@@ -1252,6 +1382,14 @@ RunService.Heartbeat:Connect(function()
 		return
 	end
 
+	-- ==================== Hazard Dodge: expiracion ====================
+	-- La ventana del hazard dodge (+Y sobre el objetivo) dura
+	-- HAZARD_DURATION segundos desde su activacion; al expirar se limpia
+	-- el estado y el objetivo del auto path vuelve a su Y normal.
+	if hazardState.active and now >= hazardState.endsAt then
+		hazardState.active = false
+	end
+
 	-- ==================== Auto Carry ====================
 	-- Prioridad sobre pickups, prompts y NPCs SOLO mientras el amigo NO
 	-- esta siendo cargado (fases moving/waiting). Una vez el carry es
@@ -1596,16 +1734,28 @@ RunService.Heartbeat:Connect(function()
 		return
 	end
 
-	local dist = (targetRoot.Position - hrp.Position).Magnitude
+	-- ==================== Hazard Dodge: offset de Y ====================
+	-- Mientras la ventana del hazard este activa, el punto al que se dirige
+	-- (y el chequeo de llegada) se desplaza HAZARD_OFFSET_Y studs hacia
+	-- arriba: el jugador sigue yendo a por el NPC pero atacandolo desde 10
+	-- studs por encima de donde normalmente estaria. Al expirar la ventana
+	-- el objetivo vuelve a su Y normal y el jugador desciende solo.
+	local hazardOffset = Vector3.zero
+	if hazardState.active then
+		hazardOffset = Vector3.new(0, CONFIG.HAZARD_OFFSET_Y, 0)
+	end
+	local goalPos = targetRoot.Position + hazardOffset
+
+	local dist = (goalPos - hrp.Position).Magnitude
 
 	if dist <= CONFIG.ARRIVE_DISTANCE then
-		-- Ya esta al lado del NPC: quedarse quieto mientras sigue vivo
+		-- Ya esta al lado del NPC: quedarse quieto mientras siga vivo
 		local bv = ensureVelocity(hrp)
 		bv.Velocity = Vector3.zero
 		return
 	end
 
-	local direction = targetRoot.Position - hrp.Position
+	local direction = goalPos - hrp.Position
 		local bv = ensureVelocity(hrp)
 
 	if direction.Magnitude > 0 then
@@ -1636,7 +1786,7 @@ screenGui.Parent = LocalPlayer:WaitForChild("PlayerGui")
 
 local panel = Instance.new("Frame")
 panel.Name = "Panel"
-panel.Size = UDim2.new(0, 220, 0, 404)
+panel.Size = UDim2.new(0, 220, 0, 368)
 panel.Position = UDim2.new(0.02, 0, 0.15, 0)
 panel.BackgroundColor3 = Color3.fromRGB(28, 28, 34)
 panel.BorderSizePixel = 0
@@ -1775,6 +1925,9 @@ local function updateStatus()
 	if not enabled then
 		status.Text = "Estado: DESACTIVADO"
 		status.TextColor3 = Color3.fromRGB(200, 80, 80)
+	elseif hazardState.active then
+		status.Text = "Hazard: esquivando (+" .. tostring(CONFIG.HAZARD_OFFSET_Y) .. " Y)"
+		status.TextColor3 = Color3.fromRGB(200, 120, 220)
 	elseif dodgeState.hovering then
 		status.Text = "Esquivando: suspendido en el aire"
 		status.TextColor3 = Color3.fromRGB(80, 200, 200)
@@ -2144,69 +2297,11 @@ atkBtn.MouseButton1Click:Connect(function()
 	end
 end)
 
--- Auto Skill toggle (casteo automatico del skill al NPC mas cercano)
-local skillRow = Instance.new("Frame")
-skillRow.Name = "AutoSkillRow"
-skillRow.Size = UDim2.new(1, -20, 0, 28)
-skillRow.Position = UDim2.new(0, 10, 0, 238)
-skillRow.BackgroundTransparency = 1
-skillRow.Parent = content
-
-local skillLabel = Instance.new("TextLabel")
-skillLabel.Size = UDim2.new(0.7, 0, 1, 0)
-skillLabel.BackgroundTransparency = 1
-skillLabel.Text = "Auto Skill"
-skillLabel.TextColor3 = Color3.fromRGB(220, 220, 225)
-skillLabel.Font = Enum.Font.Gotham
-skillLabel.TextSize = 13
-skillLabel.TextXAlignment = Enum.TextXAlignment.Left
-skillLabel.Parent = skillRow
-
-local skillBtn = Instance.new("TextButton")
-skillBtn.Name = "Toggle"
-skillBtn.Size = UDim2.new(0.24, 0, 0.7, 0)
-skillBtn.Position = UDim2.new(0.74, 0, 0.15, 0)
-skillBtn.BackgroundColor3 = Color3.fromRGB(55, 55, 62)
-skillBtn.Text = ""
-skillBtn.AutoButtonColor = false
-skillBtn.Parent = skillRow
-
-local skillCorner = Instance.new("UICorner")
-skillCorner.CornerRadius = UDim.new(1, 0)
-skillCorner.Parent = skillBtn
-
-local skillKnob = Instance.new("Frame")
-skillKnob.Size = UDim2.new(0.4, 0, 0.8, 0)
-skillKnob.Position = UDim2.new(0.05, 0, 0.1, 0)
-skillKnob.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
-skillKnob.BorderSizePixel = 0
-skillKnob.Parent = skillBtn
-
-local skillKnobCorner = Instance.new("UICorner")
-skillKnobCorner.CornerRadius = UDim.new(1, 0)
-skillKnobCorner.Parent = skillKnob
-
-local function setAutoSkillVisual(on)
-	skillBtn.BackgroundColor3 = on
-		and Color3.fromRGB(75, 195, 115)
-		or Color3.fromRGB(55, 55, 62)
-	skillKnob.Position = on
-		and UDim2.new(0.55, 0, 0.1, 0)
-		or UDim2.new(0.05, 0, 0.1, 0)
-end
-
-setAutoSkillVisual(autoSkillEnabled)
-
-skillBtn.MouseButton1Click:Connect(function()
-	autoSkillEnabled = not autoSkillEnabled
-	setAutoSkillVisual(autoSkillEnabled)
-end)
-
 -- Auto Carry toggle + lista de amigos (ScrollingFrame)
 local carryRow = Instance.new("Frame")
 carryRow.Name = "CarryRow"
 carryRow.Size = UDim2.new(1, -20, 0, 28)
-carryRow.Position = UDim2.new(0, 10, 0, 272)
+carryRow.Position = UDim2.new(0, 10, 0, 238)
 carryRow.BackgroundTransparency = 1
 carryRow.Parent = content
 
@@ -2268,7 +2363,7 @@ end)
 local carryList = Instance.new("ScrollingFrame")
 carryList.Name = "CarryList"
 carryList.Size = UDim2.new(1, -20, 0, 92)
-carryList.Position = UDim2.new(0, 10, 0, 302)
+carryList.Position = UDim2.new(0, 10, 0, 268)
 carryList.BackgroundColor3 = Color3.fromRGB(34, 34, 40)
 carryList.BorderSizePixel = 0
 carryList.ScrollBarThickness = 4
