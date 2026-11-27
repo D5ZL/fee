@@ -25,6 +25,9 @@
 	 - Auto Attack ......... integra el boton AutoAttack de TopbarPlus (Icon) y
 	                          verifica su estado real mediante el label
 	                          AutoAttackState de CenterNotification en PlayerGui
+	 - Auto Skill .......... mantiene equipada la tool de skill del Backpack y
+	                          castea el skill al NPC mas cercano cada 1 segundo
+	                          (via el RemoteEvent Cast del sistema de skills)
 	 - Estado .............. gestion del BodyVelocity (crear/destruir/congelar)
 	 - NPC Helpers ......... utilidades para encontrar y validar NPCs
 	 - Dodge ............... esquiva el latigazo de cola (RexWhip2Animation):
@@ -69,7 +72,7 @@ local CONFIG = {
 	SCAN_INTERVAL = 0.2,         -- cada cuantos segundos se revalida el objetivo NPC
 	LOW_HEALTH_THRESHOLD = 0.2, -- fraccion de vida (0-1) bajo la cual un NPC se
 	                              -- prioriza para rematarlo antes que otros
-	PROMPT_SCAN_INTERVAL = 1,    -- cada cuantos segundos se re-escanean los prompts
+	PROMPT_SCAN_INTERVAL = 4,    -- cada cuantos segundos se re-escanean los prompts
 	                              -- del workspace (escaneo completo de descendientes)
 	PROMPT_ARRIVE_DISTANCE = 6,  -- distancia maxima a la que se intenta activar un
 	                              -- prompt (se compara tambien con su
@@ -336,6 +339,110 @@ local function findTargetNPC(hrpPos)
 
 	return best
 end
+
+-- ==================== Auto Skill ====================
+-- OBJETIVO: mantener equipada la tool de skill del Backpack y disparar el
+-- skill equipado al NPC mas cercano de workspace.NPC cada
+-- AUTO_SKILL_INTERVAL segundos, enviando el cast directamente por el
+-- RemoteEvent Cast del sistema de skills (el mismo canal que usa el
+-- SkillClient cuando el jugador hace click):
+--   Cast:FireServer("cast", nombreSkill, posicionMundo, castId)
+-- NOTA: el castId propio arranca en 500000 para no chocar con los que
+-- genera SkillPredict (que empieza en 1).
+-- NOTA: el servidor valida cooldowns igual que siempre, asi que el ritmo
+-- real de disparo es min(AUTO_SKILL_INTERVAL, cooldown del skill).
+local AUTO_SKILL_INTERVAL = 1 -- segundos entre casts
+
+local autoSkillEnabled = true
+local autoSkillCastId = 500000
+
+-- RemoteEvent Cast de ReplicatedStorage.SkillsInRS.SkillSystem.Remotes.
+-- Buscado perezosamente en cada uso (nunca WaitForChild bloqueante).
+local function getSkillCastRemote()
+	local rs = game:GetService("ReplicatedStorage")
+	local skills = rs:FindFirstChild("SkillsInRS")
+	local system = skills and skills:FindFirstChild("SkillSystem")
+	local remotes = system and system:FindFirstChild("Remotes")
+	return remotes and remotes:FindFirstChild("Cast")
+end
+
+-- Tool equipada en el personaje (o nil)
+local function getEquippedSkillTool(char)
+	for _, child in ipairs(char:GetChildren()) do
+		if child:IsA("Tool") then
+			return child
+		end
+	end
+	return nil
+end
+
+-- Autoequipa la tool de skill del Backpack si no hay nada equipado.
+-- Prioriza las tools con el atributo SkillTool = true (las del sistema
+-- de skills); si no hay, equipa la primera tool normal.
+local function autoEquipSkillTool(char, humanoid)
+	local equipped = getEquippedSkillTool(char)
+	if equipped then
+		return equipped
+	end
+
+	local backpack = LocalPlayer:FindFirstChild("Backpack")
+	if not backpack then
+		return nil
+	end
+
+	local skillTool = nil
+	local anyTool = nil
+	for _, child in ipairs(backpack:GetChildren()) do
+		if child:IsA("Tool") then
+			anyTool = anyTool or child
+			if child:GetAttribute("SkillTool") == true then
+				skillTool = child
+				break
+			end
+		end
+	end
+
+	local tool = skillTool or anyTool
+	if tool then
+		humanoid:EquipTool(tool)
+	end
+	return tool
+end
+
+-- Bucle de cast: siempre activo mientras autoSkillEnabled sea true.
+-- Sobrevive a la muerte/respawn (re-equipa la tool tras reaparecer porque
+-- las tools vuelven al Backpack al morir).
+task.spawn(function()
+	while true do
+		if autoSkillEnabled then
+			pcall(function()
+				local char = LocalPlayer.Character
+				if char and char.Parent then
+					local humanoid = char:FindFirstChildOfClass("Humanoid")
+					if humanoid and humanoid.Health > 0 then
+						local tool = autoEquipSkillTool(char, humanoid)
+						local skillName = tool and tool:GetAttribute("SkillName")
+						local hrp = char:FindFirstChild("HumanoidRootPart")
+						if skillName and hrp then
+							-- Objetivo: mismo criterio que el auto path
+							-- (prioriza rematar NPCs con vida baja)
+							local target = findTargetNPC(hrp.Position)
+							local targetRoot = target and getNPCRoot(target)
+							if targetRoot then
+								local remote = getSkillCastRemote()
+								if remote then
+									autoSkillCastId = autoSkillCastId % 1000000 + 1
+									remote:FireServer("cast", skillName, targetRoot.Position, autoSkillCastId, nil)
+								end
+							end
+						end
+					end
+				end
+			end)
+		end
+		task.wait(AUTO_SKILL_INTERVAL)
+	end
+end)
 
 -- ==================== Dodge (latigazo de cola, RexWhip2Animation) ====================
 -- OBJETIVO: esquivar el ataque de latigazo de cola de los NPCs desde el
@@ -816,7 +923,7 @@ end
 --  sawPrompts     -> true cuando se vieron prompts habilitados (ronda limpia)
 --  centerTarget   -> Vector3 del centro a donde navegar (nil = no activo).
 --                    Al llegar se pone en nil (va UNA sola vez, no en loop)
---  lastCheck      -> timestamp del ultimo chequeo (throttle de 0.25s)
+--  lastCheck      -> timestamp del ultimo chequeo (throttle de 1s)
 --  lastMap / lastAreaName -> ULTIMIMA area en la que estuvo el jugador dentro
 --                    de un Bounds. NOTA: se usa en la transicion porque entre
 --                    areas hay un hueco de ~40 studs (portones) donde
@@ -837,7 +944,7 @@ local flowState = {
 
 -- Cuenta TODOS los ProximityPrompts habilitados en el workspace completo.
 -- NOTA: escanea todos los descendientes del workspace cada vez (throttled
--- a 0.25s por lastCheck). El evento se considera resuelto cuando esto da 0.
+-- a 1s por lastCheck). El evento se considera resuelto cuando esto da 0.
 local function countEnabledPrompts()
 	local count = 0
 	for _, desc in ipairs(workspace:GetDescendants()) do
@@ -852,7 +959,7 @@ local function updateAreaFlow(hrpPos, now)
 	if flowState.centerTarget then
 		return
 	end
-	if now - flowState.lastCheck < 0.25 then
+	if now - flowState.lastCheck < 1 then
 		return
 	end
 	flowState.lastCheck = now
@@ -1027,10 +1134,13 @@ end
 -- Models hijos, respetando el ritmo de un borrado por intervalo.
 local BUILD_FOLDER_NAMES = {"Area1Build", "Area2Build", "Area3Build"}
 
--- Siguiente objetivo de limpieza: primero las carpetas de build, luego
--- los Models hijos de ToyRoom, luego los Models 'Building' de
--- Divider_Gate1/2 de City, y por ultimo los Parts 'DividerBlock' de los
--- Divider_Gate de los demas minimapas. Devuelve nil cuando ya no queda nada.
+-- Siguiente objetivo de limpieza. Orden de barrido:
+--  1. Carpetas de build (Area1Build/2/3) de cualquier minimapa
+--  2. Models "Building" dentro de City.Divider_Gate1/Divider_Gate2
+--  3. Parts "DividerBlock" dentro de los Divider_Gate1/2 de los DEMAS
+--     minimapas (Neon, Rainbow, Ice, Volcano, Electro, Mecha...)
+--  4. Models de decorado dentro de DungeonMap.ToyRoom
+-- Devuelve nil cuando ya no queda nada por eliminar.
 local function findNextCleanupTarget()
 	local dm = workspace:FindFirstChild("DungeonMap")
 	if not dm then return nil end
@@ -1045,38 +1155,45 @@ local function findNextCleanupTarget()
 		end
 	end
 
-		-- 2. Models de decorado dentro de ToyRoom (uno por uno)
-	local toyRoom = dm:FindFirstChild("ToyRoom")
-	if toyRoom then
-		for _, child in ipairs(toyRoom:GetChildren()) do
-			if child:IsA("Model") then return child end
-			end
-	end
-
-	-- 3. Models 'Building' dentro de Divider_Gate1/2 de City (uno por uno)
+	-- 2. Buildings de los Divider_Gate de City (uno por uno)
 	local city = dm:FindFirstChild("City")
 	if city then
 		for _, gateName in ipairs({"Divider_Gate1", "Divider_Gate2"}) do
 			local gate = city:FindFirstChild(gateName)
 			if gate then
 				for _, child in ipairs(gate:GetChildren()) do
-					if child:IsA("Model") and child.Name == "Building" then return child end
+					if child:IsA("Model") and child.Name == "Building" then
+						return child
+					end
 				end
 			end
 		end
 	end
 
-	-- 4. Parts 'DividerBlock' dentro de Divider_Gate de los demas minimapas (uno por uno)
+	-- 3. DividerBlocks de los Divider_Gate de los minimapas NO-City
+	-- NOTA: el gate de City no lleva DividerBlocks, sus equivalentes
+-- visuales son los Buildings (paso 2), por eso aqui se excluye.
 	for _, map in ipairs(dm:GetChildren()) do
 		if map:IsA("Folder") and map.Name ~= "City" then
-			for _, gate in ipairs(map:GetChildren()) do
-				if gate.Name == "Divider_Gate" then
-				for _, child in ipairs(gate:GetChildren()) do
-					if child:IsA("BasePart") and child.Name == "DividerBlock" then return child end
+			for _, gateName in ipairs({"Divider_Gate1", "Divider_Gate2"}) do
+				local gate = map:FindFirstChild(gateName)
+				if gate then
+					for _, child in ipairs(gate:GetChildren()) do
+						if child:IsA("BasePart") and child.Name == "DividerBlock" then
+							return child
+						end
 					end
 				end
-				end
 			end
+		end
+	end
+
+	-- 4. Models de decorado dentro de ToyRoom (uno por uno)
+	local toyRoom = dm:FindFirstChild("ToyRoom")
+	if toyRoom then
+		for _, child in ipairs(toyRoom:GetChildren()) do
+			if child:IsA("Model") then return child end
+		end
 	end
 
 	return nil
@@ -1519,7 +1636,7 @@ screenGui.Parent = LocalPlayer:WaitForChild("PlayerGui")
 
 local panel = Instance.new("Frame")
 panel.Name = "Panel"
-panel.Size = UDim2.new(0, 220, 0, 368)
+panel.Size = UDim2.new(0, 220, 0, 404)
 panel.Position = UDim2.new(0.02, 0, 0.15, 0)
 panel.BackgroundColor3 = Color3.fromRGB(28, 28, 34)
 panel.BorderSizePixel = 0
@@ -2027,11 +2144,69 @@ atkBtn.MouseButton1Click:Connect(function()
 	end
 end)
 
+-- Auto Skill toggle (casteo automatico del skill al NPC mas cercano)
+local skillRow = Instance.new("Frame")
+skillRow.Name = "AutoSkillRow"
+skillRow.Size = UDim2.new(1, -20, 0, 28)
+skillRow.Position = UDim2.new(0, 10, 0, 238)
+skillRow.BackgroundTransparency = 1
+skillRow.Parent = content
+
+local skillLabel = Instance.new("TextLabel")
+skillLabel.Size = UDim2.new(0.7, 0, 1, 0)
+skillLabel.BackgroundTransparency = 1
+skillLabel.Text = "Auto Skill"
+skillLabel.TextColor3 = Color3.fromRGB(220, 220, 225)
+skillLabel.Font = Enum.Font.Gotham
+skillLabel.TextSize = 13
+skillLabel.TextXAlignment = Enum.TextXAlignment.Left
+skillLabel.Parent = skillRow
+
+local skillBtn = Instance.new("TextButton")
+skillBtn.Name = "Toggle"
+skillBtn.Size = UDim2.new(0.24, 0, 0.7, 0)
+skillBtn.Position = UDim2.new(0.74, 0, 0.15, 0)
+skillBtn.BackgroundColor3 = Color3.fromRGB(55, 55, 62)
+skillBtn.Text = ""
+skillBtn.AutoButtonColor = false
+skillBtn.Parent = skillRow
+
+local skillCorner = Instance.new("UICorner")
+skillCorner.CornerRadius = UDim.new(1, 0)
+skillCorner.Parent = skillBtn
+
+local skillKnob = Instance.new("Frame")
+skillKnob.Size = UDim2.new(0.4, 0, 0.8, 0)
+skillKnob.Position = UDim2.new(0.05, 0, 0.1, 0)
+skillKnob.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+skillKnob.BorderSizePixel = 0
+skillKnob.Parent = skillBtn
+
+local skillKnobCorner = Instance.new("UICorner")
+skillKnobCorner.CornerRadius = UDim.new(1, 0)
+skillKnobCorner.Parent = skillKnob
+
+local function setAutoSkillVisual(on)
+	skillBtn.BackgroundColor3 = on
+		and Color3.fromRGB(75, 195, 115)
+		or Color3.fromRGB(55, 55, 62)
+	skillKnob.Position = on
+		and UDim2.new(0.55, 0, 0.1, 0)
+		or UDim2.new(0.05, 0, 0.1, 0)
+end
+
+setAutoSkillVisual(autoSkillEnabled)
+
+skillBtn.MouseButton1Click:Connect(function()
+	autoSkillEnabled = not autoSkillEnabled
+	setAutoSkillVisual(autoSkillEnabled)
+end)
+
 -- Auto Carry toggle + lista de amigos (ScrollingFrame)
 local carryRow = Instance.new("Frame")
 carryRow.Name = "CarryRow"
 carryRow.Size = UDim2.new(1, -20, 0, 28)
-carryRow.Position = UDim2.new(0, 10, 0, 238)
+carryRow.Position = UDim2.new(0, 10, 0, 272)
 carryRow.BackgroundTransparency = 1
 carryRow.Parent = content
 
@@ -2093,7 +2268,7 @@ end)
 local carryList = Instance.new("ScrollingFrame")
 carryList.Name = "CarryList"
 carryList.Size = UDim2.new(1, -20, 0, 92)
-carryList.Position = UDim2.new(0, 10, 0, 268)
+carryList.Position = UDim2.new(0, 10, 0, 302)
 carryList.BackgroundColor3 = Color3.fromRGB(34, 34, 40)
 carryList.BorderSizePixel = 0
 carryList.ScrollBarThickness = 4
