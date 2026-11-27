@@ -305,7 +305,7 @@ end
 
 -- Offset vertical (studs en Y) segun el sufijo del nombre del NPC:
 --   *Rex    -> 10 studs por encima
---   *Raptor / *Carno / *Spino -> 8 studs por encima
+--   *Raptor / *Carno / *Spino -> 7 studs por encima
 --   resto   -> 0 (ir al centro normal del NPC)
 -- La comparacion es insensible a mayusculas (p.ej. "Adventuraptor"
 -- termina en "raptor" y cuenta como Raptor).
@@ -319,7 +319,7 @@ local function getNPCVerticalOffset(npc)
 	elseif string.match(name, "raptor$")
 		or string.match(name, "carno$")
 		or string.match(name, "spino$") then
-		return 8
+		return 7
 	end
 	return 0
 end
@@ -1257,6 +1257,15 @@ end)
 
 local lastScan = 0
 
+-- ==================== Medida de seguridad: vida baja ====================
+-- Siempre presente (no es un switch): cuando el jugador O el amigo del
+-- carry estan por debajo del 30% de vida, el jugador sube 30 studs en el
+-- eje Y inmediatamente y queda suspendido ahi hasta que ambos recuperen
+-- vida por encima del 30%.
+local SAFETY_HEALTH_THRESHOLD = 0.30
+local SAFETY_OFFSET_Y = 30
+local safetyState = { active = false }
+
 RunService.Heartbeat:Connect(function()
 	if not enabled then
 		destroyVelocity()
@@ -1274,6 +1283,38 @@ RunService.Heartbeat:Connect(function()
 		currentTarget = nil
 		return
 	end
+
+	-- ==================== Seguridad: vida baja (< 30%) ====================
+	-- Corre ANTES del switch "enabled": la medida esta siempre presente.
+	-- Si el jugador o el amigo del carry bajan del 30% de vida, subir
+	-- 30 studs inmediatamente (una sola vez) y quedarse suspendido hasta
+	-- que ambos vuelvan a estar por encima del 30%.
+	local lowHealth = humanoid.MaxHealth > 0
+		and humanoid.Health / humanoid.MaxHealth < SAFETY_HEALTH_THRESHOLD
+	if not lowHealth and carryFriend and carryFriend.Parent ~= nil then
+		local friendChar = carryFriend.Character
+		local friendHum = friendChar and friendChar:FindFirstChildOfClass("Humanoid")
+		if friendHum and friendHum.Health > 0 and friendHum.MaxHealth > 0
+			and friendHum.Health / friendHum.MaxHealth < SAFETY_HEALTH_THRESHOLD then
+			lowHealth = true
+		end
+	end
+
+	if lowHealth then
+		if not safetyState.active then
+			safetyState.active = true
+			print("[NPCPath] Seguridad: vida baja, subiendo +"
+				.. tostring(SAFETY_OFFSET_Y) .. " studs Y")
+			-- Subir 30 studs inmediatamente (por CFrame para atravesar
+			-- cualquier geometria sin importar el estado de colision)
+			hrp.CFrame = hrp.CFrame + Vector3.new(0, SAFETY_OFFSET_Y, 0)
+		end
+		-- Quedarse suspendido mientras alguno de los dos este bajo de vida
+		local bv = ensureVelocity(hrp)
+		bv.Velocity = Vector3.zero
+		return
+	end
+	safetyState.active = false
 
 	local now = os.clock()
 
