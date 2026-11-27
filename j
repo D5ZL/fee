@@ -34,11 +34,6 @@
 	                          atacante a < 30 studs -> retarget a NPC FUERA del
 	                          radio; si no hay NPC seguro, hover 20 studs
 	                          encima del atacante 3s
-	 - Hazard Dodge ........ esquiva los 6 peligros que caen del cielo (pillar,
-	                          pillarRainbow, icicle, meteor, lightning, missile)
-	                          via DungeonRemote: si el impacto cae a < 5 studs
-	                          del jugador, tras 1.5s el objetivo sube +10 studs
-	                          de Y durante 2s mientras sigue atacando NPCs
 	 - Auto Recoger ........ escaneo y activacion de ProximityPrompts
 	 - Detector de Areas .. localiza al jugador dentro de DungeonMap.<Mapa>.Areas
 	 - Progresion .......... al resolver todos los prompts, va al centro del
@@ -96,15 +91,6 @@ local CONFIG = {
 	                              -- duracion de la ventana de peligro del retarget
 	DODGE_COOLDOWN = 1,          -- segundos minimos entre dodges
 	DODGE_POLL_INTERVAL = 0.2,  -- sondeo de respaldo de animaciones en curso
-	-- Hazard Dodge (peligros que caen del cielo via DungeonRemote)
-	HAZARD_STYLES = {         -- estilos de hazard que se esquivan
-		"pillar", "pillarRainbow", "icicle", "meteor", "lightning", "missile",
-	},
-	HAZARD_RADIUS = 5,         -- studs: radio de deteccion alrededor del punto
-	                           -- de impacto del hazard (plano horizontal XZ)
-	HAZARD_DELAY = 1.5,        -- segundos desde la deteccion hasta subir
-	HAZARD_OFFSET_Y = 10,      -- studs que sube el objetivo en el eje Y
-	HAZARD_DURATION = 2,       -- segundos que dura el offset de Y
 	-- Auto Carry (solicitar carry al amigo seleccionado en la UI)
 	CARRY_HEIGHT = 30,          -- studs por encima del amigo donde se coloca
 	                              -- el jugador antes de pedir el carry
@@ -253,7 +239,11 @@ local function destroyVelocity()
 	end
 end
 
+local freezeActive = false
+
 local function ensureVelocity(hrp)
+	-- Si se vuelve a mover, el freeze termino: resetear el estado
+	freezeActive = false
 	if not moveVelocity or not moveVelocity.Parent then
 		destroyVelocity()
 
@@ -268,12 +258,19 @@ local function ensureVelocity(hrp)
 	return moveVelocity
 end
 
--- Congela al jugador en su posicion actual (inclusive en el aire).
--- Se usa cuando ya no hay nada a donde ir: en vez de destruir el
+-- Congela al jugador 15 studs por encima de su ultima posicion en el
+-- eje Y. Se usa cuando ya no hay nada a donde ir: en vez de destruir el
 -- BodyVelocity (lo que dejaria caer al jugador con la colision off),
--- se mantiene con Velocity = 0 para que quede suspendido en su sitio.
+-- se mantiene con Velocity = 0 para que quede suspendido en el aire.
 local function freezeInPlace(hrp)
+	local wasFrozen = freezeActive
 	local bv = ensureVelocity(hrp)
+	if not wasFrozen then
+		-- Primera vez que entra en freeze: subir 15 studs sobre la
+		-- posicion actual (ultima posicion del jugador)
+		hrp.CFrame = hrp.CFrame + Vector3.new(0, 15, 0)
+	end
+	freezeActive = true
 	bv.Velocity = Vector3.zero
 end
 
@@ -304,6 +301,27 @@ local function isNPCAlive(npc)
 		return false
 	end
 	return getNPCRoot(npc) ~= nil
+end
+
+-- Offset vertical (studs en Y) segun el sufijo del nombre del NPC:
+--   *Rex    -> 15 studs por encima
+--   *Raptor / *Carno / *Spino -> 10 studs por encima
+--   resto   -> 0 (ir al centro normal del NPC)
+-- La comparacion es insensible a mayusculas (p.ej. "Adventuraptor"
+-- termina en "raptor" y cuenta como Raptor).
+local function getNPCVerticalOffset(npc)
+	if not npc then
+		return 0
+	end
+	local name = string.lower(npc.Name)
+	if string.match(name, "rex$") then
+		return 15
+	elseif string.match(name, "raptor$")
+		or string.match(name, "carno$")
+		or string.match(name, "spino$") then
+		return 10
+	end
+	return 0
 end
 
 -- True si el NPC esta por debajo del % de vida configurado
@@ -704,121 +722,6 @@ task.spawn(function()
 				end
 			end
 		end
-	end
-end)
-
--- ==================== Hazard Dodge (peligros que caen del cielo) ====================
--- OBJETIVO: esquivar automaticamente los 6 hazards ambientales que caen del
--- cielo en los dungeons (City, Neon, etc.), detectandolos por el mismo
--- canal que usa el juego para reproducir sus efectos (el RemoteEvent
--- DungeonRemote de ReplicatedStorage, que DungeonThemeFX tambien escucha).
---
--- ESTRUCTURA DEL PAYLOAD (tabla enviada por DungeonRemote):
---   t     -> "fall" | "beam" (los hazards del cielo son de estos 2 tipos)
---   style -> "pillar" | "pillarRainbow" | "icicle" | "meteor" |
---            "lightning" | "missile"
---   p     -> Vector3 con la posicion de impacto en el suelo
---
--- COMO FUNCIONA:
---  1. Al recibir un evento fall/beam con uno de los 6 estilos, se comprueba
---     si el jugador esta a menos de HAZARD_RADIUS (5) studs del punto de
---     impacto en el plano HORIZONTAL (XZ): el hazard cae verticalmente
---     sobre p, asi que la altura actual del jugador no importa.
---  2. Si esta en riesgo, se espera HAZARD_DELAY (1.5s) desde la deteccion
---     (el jugador sigue moviendose/atacando con normalidad durante la espera).
---  3. Pasado el delay se abre una ventana de HAZARD_DURATION (2s) en la que
---     el objetivo del auto path se desplaza HAZARD_OFFSET_Y (10) studs hacia
---     arriba: el jugador sigue yendo a por los NPCs pero atacandolos desde
---     10 studs por encima de donde normalmente estaria.
---  4. Al expirar la ventana, el objetivo vuelve a su Y normal y el jugador
---     desciende solo, hasta que se detecte otro hazard.
-
-local hazardState = {
-	active = false,  -- true durante la ventana de esquive (2s)
-	endsAt = 0,      -- timestamp (os.clock) del fin de la ventana
-}
-
--- Set de estilos que se esquivan (para busqueda O(1))
-local HAZARD_STYLE_SET = {}
-for _, style in ipairs(CONFIG.HAZARD_STYLES) do
-	HAZARD_STYLE_SET[style] = true
-end
-
--- Reaccion a un evento de DungeonRemote. Solo actua con los hazards del
--- cielo (t = fall/beam) de los 6 estilos configurados.
-local function onHazardEvent(payload)
-	if not enabled then
-		return
-	end
-	if type(payload) ~= "table" then
-		return
-	end
-	local hazardType = payload.t
-	if hazardType ~= "fall" and hazardType ~= "beam" then
-		return
-	end
-	if not HAZARD_STYLE_SET[payload.style] then
-		return
-	end
-
-	local impactPos = payload.p
-	if typeof(impactPos) ~= "Vector3" then
-		return
-	end
-
-	local char = LocalPlayer.Character
-	local hrp = char and char:FindFirstChild("HumanoidRootPart")
-	if not hrp then
-		return
-	end
-
-	-- Distancia en el plano horizontal (XZ): el hazard cae verticalmente
-	-- sobre el punto de impacto, por lo que la Y del jugador no cuenta
-	local flatDist = (Vector3.new(hrp.Position.X - impactPos.X, 0,
-		hrp.Position.Z - impactPos.Z)).Magnitude
-	if flatDist > CONFIG.HAZARD_RADIUS then
-		return
-	end
-
-	print("[NPCPath] Hazard detectado (" .. tostring(payload.style)
-		.. ") a " .. string.format("%.1f", flatDist)
-		.. " studs: esquive en " .. tostring(CONFIG.HAZARD_DELAY) .. "s")
-
-	-- Esperar HAZARD_DELAY desde la deteccion y abrir la ventana de esquive
-	-- de HAZARD_DURATION segundos. Durante la espera el jugador sigue con
-	-- el auto path normal (no se congela ni se detiene).
-	task.delay(CONFIG.HAZARD_DELAY, function()
-		if not enabled then
-			return
-		end
-		local char2 = LocalPlayer.Character
-		local hrp2 = char2 and char2:FindFirstChild("HumanoidRootPart")
-		if not hrp2 then
-			return
-		end
-
-		-- Si llega otro hazard mientras la ventana esta abierta, se refresca
-		-- el fin de la ventana (nunca se apilan offsets: siempre es +10 Y)
-		hazardState.active = true
-		hazardState.endsAt = os.clock() + CONFIG.HAZARD_DURATION
-		print("[NPCPath] Hazard dodge activo: +" .. tostring(CONFIG.HAZARD_OFFSET_Y)
-			.. " studs Y durante " .. tostring(CONFIG.HAZARD_DURATION) .. "s")
-	end)
-end
-
--- Conectar al DungeonRemote de ReplicatedStorage. Puede replicar tarde al
--- cliente, asi que se reintenta cada segundo hasta encontrarlo (una sola
--- conexion, igual que DungeonThemeFX: varios listeners pueden convivir en
--- el mismo RemoteEvent sin interferirse).
-task.spawn(function()
-	local ReplicatedStorage = game:GetService("ReplicatedStorage")
-	while true do
-		local remote = ReplicatedStorage:FindFirstChild("DungeonRemote")
-		if remote then
-			remote.OnClientEvent:Connect(onHazardEvent)
-			break
-		end
-		task.wait(1)
 	end
 end)
 
@@ -1382,14 +1285,6 @@ RunService.Heartbeat:Connect(function()
 		return
 	end
 
-	-- ==================== Hazard Dodge: expiracion ====================
-	-- La ventana del hazard dodge (+Y sobre el objetivo) dura
-	-- HAZARD_DURATION segundos desde su activacion; al expirar se limpia
-	-- el estado y el objetivo del auto path vuelve a su Y normal.
-	if hazardState.active and now >= hazardState.endsAt then
-		hazardState.active = false
-	end
-
 	-- ==================== Auto Carry ====================
 	-- Prioridad sobre pickups, prompts y NPCs SOLO mientras el amigo NO
 	-- esta siendo cargado (fases moving/waiting). Una vez el carry es
@@ -1734,17 +1629,10 @@ RunService.Heartbeat:Connect(function()
 		return
 	end
 
-	-- ==================== Hazard Dodge: offset de Y ====================
-	-- Mientras la ventana del hazard este activa, el punto al que se dirige
-	-- (y el chequeo de llegada) se desplaza HAZARD_OFFSET_Y studs hacia
-	-- arriba: el jugador sigue yendo a por el NPC pero atacandolo desde 10
-	-- studs por encima de donde normalmente estaria. Al expirar la ventana
-	-- el objetivo vuelve a su Y normal y el jugador desciende solo.
-	local hazardOffset = Vector3.zero
-	if hazardState.active then
-		hazardOffset = Vector3.new(0, CONFIG.HAZARD_OFFSET_Y, 0)
-	end
-	local goalPos = targetRoot.Position + hazardOffset
+	-- Punto de destino: centro del NPC + offset vertical segun su
+	-- nombre (Rex +15, Raptor/Carno/Spino +10, resto 0)
+	local goalPos = targetRoot.Position
+		+ Vector3.new(0, getNPCVerticalOffset(currentTarget), 0)
 
 	local dist = (goalPos - hrp.Position).Magnitude
 
@@ -1925,9 +1813,6 @@ local function updateStatus()
 	if not enabled then
 		status.Text = "Estado: DESACTIVADO"
 		status.TextColor3 = Color3.fromRGB(200, 80, 80)
-	elseif hazardState.active then
-		status.Text = "Hazard: esquivando (+" .. tostring(CONFIG.HAZARD_OFFSET_Y) .. " Y)"
-		status.TextColor3 = Color3.fromRGB(200, 120, 220)
 	elseif dodgeState.hovering then
 		status.Text = "Esquivando: suspendido en el aire"
 		status.TextColor3 = Color3.fromRGB(80, 200, 200)
