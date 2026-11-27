@@ -77,6 +77,11 @@ local CONFIG = {
 	PROMPT_ARRIVE_DISTANCE = 6,  -- distancia maxima a la que se intenta activar un
 	                              -- prompt (se compara tambien con su
 	                              -- MaxActivationDistance y se usa el menor)
+	-- Nest (escaneo periodico, mismo patron que los prompts)
+	NEST_SCAN_INTERVAL = 4,     -- cada cuantos segundos se escanea el NestSpot
+	                              -- buscando un Model con HumanoidRootPart
+	NEST_VERTICAL_OFFSET = 10,  -- studs en Y por encima del Nest a los que
+	                              -- se coloca el jugador
 	-- Dodge (latigazo de cola RexWhip2Animation de los NPCs)
 	DODGE_ANIMATION_ID = "rbxassetid://135217978919993", -- animacion que dispara el dodge
 	DODGE_ANIMATION_NAME = "RexWhip2Animation",         -- verificacion secundaria por nombre
@@ -304,20 +309,26 @@ local function isNPCAlive(npc)
 end
 
 -- Offset vertical (studs en Y) segun el sufijo del nombre del NPC:
---   *Rex    -> 10 studs por encima
---   *Raptor / *Carno / *Spino -> 7 studs por encima
---   resto   -> 0 (ir al centro normal del NPC)
+--   *Imperial Rex -> 8 studs por encima
+--   *Rex          -> 10 studs por encima
+--   *Raptor       -> 6 studs por encima
+--   *Carno / *Spino -> 7 studs por encima
+--   resto         -> 0 (ir al centro normal del NPC)
 -- La comparacion es insensible a mayusculas (p.ej. "Adventuraptor"
--- termina en "raptor" y cuenta como Raptor).
+-- termina en "raptor" y cuenta como Raptor). Imperial Rex se comprueba
+-- ANTES que Rex porque ambos terminan en "rex".
 local function getNPCVerticalOffset(npc)
 	if not npc then
 		return 0
 	end
 	local name = string.lower(npc.Name)
-	if string.match(name, "rex$") then
+	if string.match(name, "imperial rex$") then
+		return 8
+	elseif string.match(name, "rex$") then
 		return 10
-	elseif string.match(name, "raptor$")
-		or string.match(name, "carno$")
+	elseif string.match(name, "raptor$") then
+		return 6
+	elseif string.match(name, "carno$")
 		or string.match(name, "spino$") then
 		return 7
 	end
@@ -900,24 +911,59 @@ local function getAreaMovePoint(area)
 	return nil
 end
 
--- Nest activo: durante el juego se añade un Model (con cualquier nombre)
--- dentro de NestSpot que contiene un Humanoid. Se buscan los Models
--- hijos directos de NestSpot y se comprueba si alguno tiene un Humanoid
--- vivo en cualquier nivel de su jerarquia.
-local function getActiveNestFromSpot(nestSpot)
+-- ==================== Nest (escaneo periodico como prompts) ===================
+-- FUNCIONA IGUAL QUE EL SISTEMA DE PROMPTS:
+--  1. Cada NEST_SCAN_INTERVAL (4) segundos se busca en la carpeta NestSpot
+--     (workspace.DungeonMap.<Mapa>.Goals.NestSpot) si hay un Model.
+--  2. Si hay uno, se comprueba si ese Model tiene un HumanoidRootPart
+--     (indicador de que es un objetivo atacable). NOTA: la deteccion es por
+--     HumanoidRootPart, NO por Humanoid.
+--  3. Si lo tiene, pasa a ser nestState.activeNest y recibe prioridad
+--     ABSOLUTA por encima de los NPCs (el main loop va hacia el SI O SI).
+--  4. Una vez activo, se monitoriza la vida de su Humanoid cada frame hasta
+--     que llegue a 0 (o el modelo desaparezca): solo entonces se libera.
+--
+-- ESTADO (nestState):
+--  activeNest -> Model del Nest activo (nil = sin Nest)
+--  lastScan   -> timestamp del ultimo escaneo (throttle de 4s)
+local nestState = {
+	activeNest = nil,
+	lastScan = 0,
+}
+
+-- True si el Nest sigue siendo un objetivo valido:
+--  - el Model sigue en el workspace
+--  - sigue teniendo HumanoidRootPart
+--  - su Humanoid (si existe) sigue con vida > 0
+local function isNestStillValid(nest)
+	if not nest or not nest.Parent then
+		return false
+	end
+	if not nest:FindFirstChild("HumanoidRootPart", true) then
+		return false
+	end
+	local hum = nest:FindFirstChildOfClass("Humanoid", true)
+	if hum and hum.Health <= 0 then
+		return false
+	end
+	return true
+end
+
+-- Busca un Model con HumanoidRootPart hijo directo (o descendiente) de un
+-- NestSpot. Devuelve el primer Model valido encontrado o nil.
+local function findNestInSpot(nestSpot)
 	if not nestSpot then return nil end
 	for _, child in ipairs(nestSpot:GetChildren()) do
-		if child:IsA("Model") then
-			local hum = child:FindFirstChildOfClass("Humanoid", true)
-			if hum and hum.Health > 0 and getNPCRoot(child) then
-				return child
-			end
+		if child:IsA("Model") and child:FindFirstChild("HumanoidRootPart", true) then
+			return child
 		end
 	end
 	return nil
 end
 
-local function getActiveNest(hrpPos)
+-- Escaneo completo de Nests: primero el NestSpot del minimapa donde esta
+-- el jugador, luego el de todos los demas minimapas (fallback).
+local function scanForNest(hrpPos)
 	local dm = getDungeonMap()
 	if not dm then return nil end
 
@@ -926,20 +972,45 @@ local function getActiveNest(hrpPos)
 	if map then
 		local goals = map:FindFirstChild("Goals")
 		local nestSpot = goals and goals:FindFirstChild("NestSpot")
-		local nest = getActiveNestFromSpot(nestSpot)
+		local nest = findNestInSpot(nestSpot)
 		if nest then return nest end
 	end
 
 	-- Fallback: revisar todos los minimapas
-	for _, map in ipairs(dm:GetChildren()) do
-		if map:IsA("Folder") then
-			local goals = map:FindFirstChild("Goals")
+	for _, otherMap in ipairs(dm:GetChildren()) do
+		if otherMap:IsA("Folder") then
+			local goals = otherMap:FindFirstChild("Goals")
 			local nestSpot = goals and goals:FindFirstChild("NestSpot")
-			local nest = getActiveNestFromSpot(nestSpot)
+			local nest = findNestInSpot(nestSpot)
 			if nest then return nest end
 		end
 	end
 	return nil
+end
+
+-- Actualiza el Nest activo (se llama desde el main loop):
+--  - Si hay Nest activo: verificar cada frame que siga vivo (su Humanoid
+--    no haya llegado a 0). Si murio, liberarlo y permitir re-escaneo.
+--  - Si no hay Nest activo: re-escanear cada NEST_SCAN_INTERVAL segundos.
+local function updateNest(hrpPos, now)
+	if nestState.activeNest then
+		if isNestStillValid(nestState.activeNest) then
+			return nestState.activeNest
+		end
+		-- El Nest murio (vida a 0) o desaparecio: liberar
+		print("[NPCPath] Nest eliminado (vida a 0 o desaparecio)")
+		nestState.activeNest = nil
+	end
+
+	if now - nestState.lastScan >= CONFIG.NEST_SCAN_INTERVAL then
+		nestState.lastScan = now
+		local nest = scanForNest(hrpPos)
+		if nest then
+			nestState.activeNest = nest
+			print("[NPCPath] Nest detectado: " .. nest.Name)
+		end
+	end
+	return nestState.activeNest
 end
 
 -- ==================== Progresion de Areas ====================
@@ -1263,10 +1334,18 @@ local lastScan = 0
 -- eje Y inmediatamente y queda suspendido ahi hasta que ambos recuperen
 -- vida por encima del 30%.
 local SAFETY_HEALTH_THRESHOLD = 0.30
-local SAFETY_OFFSET_Y = 30
-local safetyState = { active = false }
+local SAFETY_OFFSET_Y = 60
+local SAFETY_ORBIT_RADIUS = 75  -- studs de radio de la orbita
+local SAFETY_ORBIT_SPEED = 50   -- studs/s de velocidad tangencial
+local safetyState = {
+	active = false,
+	centerX = 0,     -- centro de la orbita en XZ (donde estaba el jugador
+	centerZ = 0,    -- al activarse la proteccion)
+	targetY = 0,    -- Y fija durante toda la orbita
+	angle = 0,      -- angulo actual de la orbita
+}
 
-RunService.Heartbeat:Connect(function()
+RunService.Heartbeat:Connect(function(dt)
 	if not enabled then
 		destroyVelocity()
 		currentTarget = nil
@@ -1303,15 +1382,38 @@ RunService.Heartbeat:Connect(function()
 	if lowHealth then
 		if not safetyState.active then
 			safetyState.active = true
+			-- Centro de la orbita: la posicion XZ donde estaba el jugador al
+			-- activarse la proteccion. La Y objetivo es 60 studs mas arriba.
+			safetyState.centerX = hrp.Position.X
+			safetyState.centerZ = hrp.Position.Z
+			safetyState.targetY = hrp.Position.Y + SAFETY_OFFSET_Y
+			-- Empezar la orbita desde el angulo que apunta hacia donde esta el
+			-- jugador respecto al centro (si esta en el centro, angulo 0)
+			local offsetX = hrp.Position.X - safetyState.centerX
+			local offsetZ = hrp.Position.Z - safetyState.centerZ
+			if offsetX * offsetX + offsetZ * offsetZ > 0 then
+				safetyState.angle = math.atan2(offsetZ, offsetX)
+			else
+				safetyState.angle = 0
+			end
 			print("[NPCPath] Seguridad: vida baja, subiendo +"
 				.. tostring(SAFETY_OFFSET_Y) .. " studs Y")
 			-- Subir 30 studs inmediatamente (por CFrame para atravesar
 			-- cualquier geometria sin importar el estado de colision)
 			hrp.CFrame = hrp.CFrame + Vector3.new(0, SAFETY_OFFSET_Y, 0)
 		end
-		-- Quedarse suspendido mientras alguno de los dos este bajo de vida
-		local bv = ensureVelocity(hrp)
-		bv.Velocity = Vector3.zero
+		-- Orbitar: avanzar el angulo y colocar al jugador en el circulo de
+		-- radio 75 alrededor del centro, siempre a la misma Y (por PivotTo,
+		-- para atravesar cualquier geometria sin importar la colision)
+		safetyState.angle = safetyState.angle
+			+ (SAFETY_ORBIT_SPEED / SAFETY_ORBIT_RADIUS) * dt
+		-- Colocar al jugador en el punto de la orbita usando la parte raiz
+		local orbitCFrame = CFrame.new(
+			safetyState.centerX + math.cos(safetyState.angle) * SAFETY_ORBIT_RADIUS,
+			safetyState.targetY,
+			safetyState.centerZ + math.sin(safetyState.angle) * SAFETY_ORBIT_RADIUS
+		)
+		hrp.CFrame = orbitCFrame
 		return
 	end
 	safetyState.active = false
@@ -1481,11 +1583,12 @@ RunService.Heartbeat:Connect(function()
 	end
 
 	-- ==================== Nest (prioridad absoluta) ====================
-	-- Si el Nest tiene un Humanoid vivo, ir SI O SI hacia el,
-	-- ignorando prompts y todo otro NPC hasta matarlo.
+	-- Si hay un Nest activo (Model con HumanoidRootPart detectado en el
+	-- escaneo de 4s), ir SI O SI hacia el, ignorando prompts y todo otro
+	-- NPC hasta que su Humanoid llegue a 0 de vida.
 	-- NOTA: el Nest aparece en el centro del area al completar el evento de
 	-- prompts; por eso la progresion lleva al jugador justo ahi.
-	local activeNest = getActiveNest(hrp.Position)
+	local activeNest = updateNest(hrp.Position, now)
 	if activeNest then
 		local nestRoot = getNPCRoot(activeNest)
 		if nestRoot then
@@ -1493,7 +1596,7 @@ RunService.Heartbeat:Connect(function()
 			currentTarget = activeNest
 
 			local bv = ensureVelocity(hrp)
-			local nestGoal = nestRoot.Position + Vector3.new(0, 10, 0)
+			local nestGoal = nestRoot.Position + Vector3.new(0, CONFIG.NEST_VERTICAL_OFFSET, 0)
 			local nestDist = (nestGoal - hrp.Position).Magnitude
 			if nestDist <= CONFIG.ARRIVE_DISTANCE then
 				bv.Velocity = Vector3.zero
