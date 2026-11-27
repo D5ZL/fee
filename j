@@ -92,7 +92,7 @@ local CONFIG = {
 	                              -- distancia del atacante
 	DODGE_HEIGHT = 20,           -- studs por encima del atacante cuando no hay
 	                              -- ningun NPC seguro (solo queda el atacante)
-	DODGE_DURATION = 3,          -- segundos de suspension sobre el atacante y
+	DODGE_DURATION = 1,          -- segundos de suspension sobre el atacante y
 	                              -- duracion de la ventana de peligro del retarget
 	DODGE_COOLDOWN = 1,          -- segundos minimos entre dodges
 	DODGE_POLL_INTERVAL = 0.2,  -- sondeo de respaldo de animaciones en curso
@@ -328,14 +328,14 @@ local function getNPCVerticalOffset(npc)
 	end
 	local name = string.lower(npc.Name)
 	if string.match(name, "imperial rex$") then
-		return 7
+		return 5
 	elseif string.match(name, "rex$") then
-		return 8
-	elseif string.match(name, "raptor$") then
 		return 6
+	elseif string.match(name, "raptor$") then
+		return 3
 	elseif string.match(name, "carno$")
 		or string.match(name, "spino$") then
-		return 7
+		return 3
 	end
 	return 0
 end
