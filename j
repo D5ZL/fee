@@ -61,6 +61,28 @@ if not iconOk then
 	IconLib = nil
 end
 
+-- ==================== Deteccion de juego (Main vs Dungeon) ====================
+-- Si existe workspace.DungeonEntrance estamos en el juego MAIN: alli manda
+-- AutoDungeonStart y TODO lo de NPCPath arranca DESACTIVADO.
+-- Si no existe (o aparece DungeonMap, marcador de la dungeon), estamos en
+-- el juego secundario: NPCPath funciona con normalidad.
+local inMainGame = false
+do
+	local deadline = os.clock() + 10
+	while os.clock() < deadline do
+		if workspace:FindFirstChild("DungeonEntrance") then
+			inMainGame = true
+			break
+		end
+		if workspace:FindFirstChild("DungeonMap") then
+			break -- marcador de la dungeon: no esperar mas
+		end
+		task.wait(0.25)
+	end
+end
+print("[NPCPath] Juego detectado: "
+	.. (inMainGame and "MAIN (NPCPath desactivado)" or "DUNGEON (NPCPath activo)"))
+
 -- ==================== Config ====================
 -- Constantes ajustables. La velocidad se puede cambiar en la GUI (TextBox + OK).
 -- NOTA: todas las distancias estan en studs.
@@ -102,11 +124,13 @@ local CONFIG = {
 	CARRY_WAIT_TIMEOUT = 10,   -- segundos esperando aceptacion antes de
 	                              -- reintentar la solicitud de carry
 	CARRY_RETRY_DELAY = 3,      -- segundos minimos entre envios de request
-	-- Rejoin (al morir el ToyRex)
-	TOYREX_NAME = "ToyRex",       -- nombre del NPC que dispara el rejoin
+	-- Reset Character (al morir el ToyRex)
+	TOYREX_NAME = "ToyRex",       -- nombre del NPC que dispara el reset
 	TOYREX_SCAN_INTERVAL = 4,     -- cada cuantos segundos se busca el ToyRex
-	TOYREX_REJOIN_DELAY = 5,      -- segundos tras la muerte del ToyRex antes
-	                              -- de hacer rejoin al mismo servidor
+	TOYREX_RESET_DELAY = 5,       -- segundos tras la muerte del ToyRex antes
+	                              -- de hacer reset del personaje (BreakJoints)
+	TOYREX_RESET_COOLDOWN = 6,   -- segundos de cooldown tras el reset
+	                              -- para evitar el anti-cheat
 	-- Limpieza de builds (Area1Build/2/3 de cada minimapa)
 	BUILD_DELETE_INTERVAL = 0.5, -- segundos entre eliminaciones de carpetas
 	                              -- de build (una por tick: nunca de golpe,
@@ -120,8 +144,10 @@ local CONFIG = {
 -- autopickupEnabled -> Auto Pick Up: prioriza objetos de DungeonPickups
 -- NOTA: TODO activado por defecto excepto Auto Carry (el usuario debe
 -- seleccionar un amigo en la lista antes de activarlo)
-local enabled = true
-local autoAttackEnabled = true
+-- NOTA: en el juego MAIN todo arranca DESACTIVADO (inMainGame = true);
+-- en la dungeon arranca activado como siempre.
+local enabled = not inMainGame
+local autoAttackEnabled = not inMainGame
 
 -- ==================== Colision ====================
 -- Quita la colision TOTAL del jugador con el workspace:
@@ -135,7 +161,7 @@ local autoAttackEnabled = true
 -- collisionEnabled = true  -> colision desactivada (atraviesa todo)
 -- collisionEnabled = false -> colision normal del juego
 -- (el nombre es contra-intuitivo: true significa "aplicar no-colision")
-local collisionEnabled = true
+local collisionEnabled = not inMainGame
 
 local function applyNoCollision(char)
 	-- Recorre TODAS las partes del personaje y apaga CanCollide.
@@ -401,7 +427,7 @@ end
 -- real de disparo es min(AUTO_SKILL_INTERVAL, cooldown del skill).
 local AUTO_SKILL_INTERVAL = 1 -- segundos entre casts
 
-local autoSkillEnabled = true
+local autoSkillEnabled = not inMainGame
 local autoSkillCastId = 500000
 
 -- RemoteEvent Cast de ReplicatedStorage.SkillsInRS.SkillSystem.Remotes.
@@ -753,8 +779,8 @@ end)
 --  lastPromptScan     -> timestamp del ultimo escaneo completo
 --  activePrompts      -> lista de prompts disponibles (refresco cada 1 seg)
 --  collectedPrompts  -> set de prompts ya resueltos en esta ronda (prompt -> true)
-local autoCollectEnabled = true
-local autopickupEnabled = true
+local autoCollectEnabled = not inMainGame
+local autopickupEnabled = not inMainGame
 local promptTarget = nil
 local holdingPrompt = false
 local lastPromptScan = 0
@@ -1018,22 +1044,19 @@ local function updateNest(hrpPos, now)
 	return nestState.activeNest
 end
 
--- ==================== Rejoin al matar ToyRex ====================
+-- ==================== Reset Character al matar ToyRex ====================
 -- FUNCIONA IGUAL QUE EL NEST (patron de escaneo periodico):
 --  1. Cada TOYREX_SCAN_INTERVAL (4) segundos se busca en el workspace un
 --     Model llamado "ToyRex" que tenga un Humanoid con vida > 0.
 --  2. Una vez detectado, se monitoriza su vida en cada tick.
---  3. Cuando su vida llega a 0, se espera TOYREX_REJOIN_DELAY (5) segundos
---     y se hace REJOIN al mismo servidor (TeleportToPlaceInstance con
---     PlaceId + JobId del servidor actual).
--- NOTA: en Studio el servidor local no tiene JobId (cadena vacia), asi que
--- el rejoin se omite en playtest local para no romper la sesion.
-local TeleportService = game:GetService("TeleportService")
-
+--  3. Cuando su vida llega a 0, se espera TOYREX_RESET_DELAY (5) segundos
+--     y se ejecuta el RESET CHARACTER (BreakJoints), seguido de un cooldown
+--     de TOYREX_RESET_COOLDOWN (6) segundos para evitar el anti-cheat.
+--     Tras el cooldown se vuelve a monitorizar (puede haber mas ToyRex).
+-- NOTA: solo corre en la dungeon (en el main no hay ToyRex).
 local toyrexState = {
-	target = nil,      -- Model del ToyRex detectado (nil = no detectado aun)
-	lastScan = 0,      -- timestamp del ultimo escaneo
-	rejoining = false, -- true cuando el rejoin ya fue lanzado
+	target = nil,     -- Model del ToyRex detectado (nil = no detectado aun)
+	lastScan = 0,     -- timestamp del ultimo escaneo
 }
 
 -- Busca en todo el workspace un Model con el nombre del ToyRex que
@@ -1051,11 +1074,9 @@ local function findToyRex()
 end
 
 task.spawn(function()
-	while true do
-		if toyrexState.rejoining then
-			return -- el rejoin ya fue lanzado: terminar el loop
-		end
+	if inMainGame then return end -- el ToyRex solo existe en la dungeon
 
+	while true do
 		local now = os.clock()
 
 		if not toyrexState.target then
@@ -1073,19 +1094,23 @@ task.spawn(function()
 			local hum = toyrexState.target:FindFirstChildOfClass("Humanoid", true)
 			local dead = (not hum) or hum.Health <= 0 or toyrexState.target.Parent == nil
 			if dead then
-				print("[NPCPath] ToyRex murio, rejoin en " .. CONFIG.TOYREX_REJOIN_DELAY .. "s")
-				task.wait(CONFIG.TOYREX_REJOIN_DELAY)
+				print("[NPCPath] ToyRex murio, reset del personaje en "
+					.. CONFIG.TOYREX_RESET_DELAY .. "s")
+				task.wait(CONFIG.TOYREX_RESET_DELAY)
 
-				toyrexState.rejoining = true
-				-- REJOIN: volver al MISMO servidor (PlaceId + JobId)
-				if game.JobId ~= "" then
-					TeleportService:TeleportToPlaceInstance(
-						game.PlaceId, game.JobId, LocalPlayer
-					)
+				-- RESET CHARACTER: mismo metodo que el boton de reset
+				-- (BreakJoints)
+				local char = LocalPlayer.Character
+				if char and char.Parent then
+					char:BreakJoints()
 				else
-					warn("[NPCPath] Rejoin omitido: servidor de Studio sin JobId")
+					warn("[NPCPath] Reset omitido: sin personaje")
 				end
-				return
+
+				-- Cooldown de 6s para evitar el anti-cheat (igual que el
+				-- boton de reset); despues se vuelve a monitorizar
+				task.wait(CONFIG.TOYREX_RESET_COOLDOWN)
+				toyrexState.target = nil
 			end
 		end
 
@@ -1384,6 +1409,7 @@ local function findNextCleanupTarget()
 end
 
 task.spawn(function()
+	if inMainGame then return end -- solo hay decorado de dungeon que limpiar
 	while true do
 		task.wait(CONFIG.BUILD_DELETE_INTERVAL)
 		local target = findNextCleanupTarget()
