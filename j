@@ -328,9 +328,9 @@ local function getNPCVerticalOffset(npc)
 	end
 	local name = string.lower(npc.Name)
 	if string.match(name, "imperial rex$") then
-		return 8
+		return 7
 	elseif string.match(name, "rex$") then
-		return 10
+		return 8
 	elseif string.match(name, "raptor$") then
 		return 6
 	elseif string.match(name, "carno$")
