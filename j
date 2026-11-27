@@ -62,7 +62,7 @@ end
 -- Constantes ajustables. La velocidad se puede cambiar en la GUI (TextBox + OK).
 -- NOTA: todas las distancias estan en studs.
 local CONFIG = {
-	SPEED = 150,                 -- velocidad de desplazamiento (studs/seg). Se aplica
+	SPEED = 200,                 -- velocidad de desplazamiento (studs/seg). Se aplica
 	                              -- como magnitud del Vector3 del BodyVelocity
 	ARRIVE_DISTANCE = 5,         -- distancia al objetivo a la que se considera
 	                              -- "llegado" y se detiene (velocity = 0)
@@ -101,8 +101,10 @@ local CONFIG = {
 -- autoAttackEnabled -> fuerza que el Auto Attack de la topbar este activo
 -- autoCollectEnabled -> Auto Press: ir a los ProximityPrompts y activarlos
 -- autopickupEnabled -> Auto Pick Up: prioriza objetos de DungeonPickups
-local enabled = false
-local autoAttackEnabled = false
+-- NOTA: TODO activado por defecto excepto Auto Carry (el usuario debe
+-- seleccionar un amigo en la lista antes de activarlo)
+local enabled = true
+local autoAttackEnabled = true
 
 -- ==================== Colision ====================
 -- Quita la colision TOTAL del jugador con el workspace:
@@ -591,8 +593,8 @@ end)
 --  lastPromptScan     -> timestamp del ultimo escaneo completo
 --  activePrompts      -> lista de prompts disponibles (refresco cada 1 seg)
 --  collectedPrompts  -> set de prompts ya resueltos en esta ronda (prompt -> true)
-local autoCollectEnabled = false
-local autopickupEnabled = false
+local autoCollectEnabled = true
+local autopickupEnabled = true
 local promptTarget = nil
 local holdingPrompt = false
 local lastPromptScan = 0
@@ -1556,6 +1558,9 @@ local function setToggleVisual(on)
 		and UDim2.new(0.55, 0, 0.1, 0)
 		or UDim2.new(0.05, 0, 0.1, 0)
 end
+
+-- Reflejar el estado inicial (activado por defecto) en la GUI
+setToggleVisual(enabled)
 
 local function updateStatus()
 	if not enabled then
