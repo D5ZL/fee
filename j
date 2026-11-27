@@ -1,0 +1,2145 @@
+--[[ ===========================================================================
+	NPCPath — Auto Path (LocalScript en StarterPlayerScripts)
+	===========================================================================
+
+	QUE ES:
+	Script de CLIENTE (LocalScript) que mueve automaticamente al jugador usando
+	un BodyVelocity en el HumanoidRootPart. NO usa PathfindingService: se mueve
+	 en linea recta hacia el objetivo, ignorando obstaculos cuando la colision
+	 esta desactivada (CanCollide = false en las partes del personaje).
+
+	ARQUITECTURA GENERAL (orden de prioridad del movimiento en cada frame):
+	  1. Auto Pick Up   -> objetos que aparecen en workspace.DungeonPickups
+	  2. Ir al centro   -> al completar el evento de prompts, va UNA vez al
+	                        centro del Bounds del siguiente area (flowState)
+	  3. Nest           -> si hay un Nest vivo en el NestSpot del mapa, va a el
+	                        SI O SI (prioridad absoluta sobre NPCs y prompts)
+	  4. Prompts        -> ProximityPrompts habilitados (Auto Press)
+	  5. NPCs           -> NPC vivo mas cercano de workspace.NPC (rematando
+	                        primero a los que estan con <= 20% de vida)
+	  6. Nada           -> congela al jugador en el sitio (freezeInPlace)
+
+	SECCIONES DEL SCRIPT (en orden):
+	 - Config .............. constantes ajustables (velocidad, distancias, umbrales)
+	 - Colision ............ Heartbeat que fuerza CanCollide = false en el personaje
+	 - Auto Attack ......... integra el boton AutoAttack de TopbarPlus (Icon) y
+	                          verifica su estado real mediante el label
+	                          AutoAttackState de CenterNotification en PlayerGui
+	 - Estado .............. gestion del BodyVelocity (crear/destruir/congelar)
+	 - NPC Helpers ......... utilidades para encontrar y validar NPCs
+	 - Dodge ............... esquiva el latigazo de cola (RexWhip2Animation):
+	                          atacante a < 30 studs -> retarget a NPC FUERA del
+	                          radio; si no hay NPC seguro, hover 20 studs
+	                          encima del atacante 3s
+	 - Auto Recoger ........ escaneo y activacion de ProximityPrompts
+	 - Detector de Areas .. localiza al jugador dentro de DungeonMap.<Mapa>.Areas
+	 - Progresion .......... al resolver todos los prompts, va al centro del
+	                          siguiente area UNA sola vez
+	 - Main Loop ........... Heartbeat que decide el objetivo y aplica la velocidad
+	 - GUI ................. panel con toggles (tecla K para mostrar/ocultar)
+	 - Keybinds / Draggable movimientos de la ventana
+
+	NOTA PARA ANALISIS: todo comentario con "NOTA:" explica una decision de
+	diseno no obvia (por que se hace asi y no de otra forma).
+	=========================================================================== ]]
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local TweenService = game:GetService("TweenService")
+
+local LocalPlayer = Players.LocalPlayer
+
+-- Modulo Icon (TopbarPlus) para controlar el boton AutoAttack de la topbar
+local iconOk, IconLib = pcall(function()
+	return require(game:GetService("ReplicatedStorage"):WaitForChild("Icon"))
+end)
+if not iconOk then
+	IconLib = nil
+end
+
+-- ==================== Config ====================
+-- Constantes ajustables. La velocidad se puede cambiar en la GUI (TextBox + OK).
+-- NOTA: todas las distancias estan en studs.
+local CONFIG = {
+	SPEED = 150,                 -- velocidad de desplazamiento (studs/seg). Se aplica
+	                              -- como magnitud del Vector3 del BodyVelocity
+	ARRIVE_DISTANCE = 5,         -- distancia al objetivo a la que se considera
+	                              -- "llegado" y se detiene (velocity = 0)
+	SCAN_INTERVAL = 0.2,         -- cada cuantos segundos se revalida el objetivo NPC
+	LOW_HEALTH_THRESHOLD = 0.2, -- fraccion de vida (0-1) bajo la cual un NPC se
+	                              -- prioriza para rematarlo antes que otros
+	PROMPT_SCAN_INTERVAL = 1,    -- cada cuantos segundos se re-escanean los prompts
+	                              -- del workspace (escaneo completo de descendientes)
+	PROMPT_ARRIVE_DISTANCE = 6,  -- distancia maxima a la que se intenta activar un
+	                              -- prompt (se compara tambien con su
+	                              -- MaxActivationDistance y se usa el menor)
+	-- Dodge (latigazo de cola RexWhip2Animation de los NPCs)
+	DODGE_ANIMATION_ID = "rbxassetid://135217978919993", -- animacion que dispara el dodge
+	DODGE_ANIMATION_NAME = "RexWhip2Animation",         -- verificacion secundaria por nombre
+	DANGER_RADIUS = 30,          -- studs: radio de peligro alrededor del NPC atacante.
+	                              -- El atacante solo se esquiva si esta a MENOS de
+	                              -- esta distancia del jugador, y el NPC seguro al
+	                              -- que retargetear debe estar a MAS de esta
+	                              -- distancia del atacante
+	DODGE_HEIGHT = 20,           -- studs por encima del atacante cuando no hay
+	                              -- ningun NPC seguro (solo queda el atacante)
+	DODGE_DURATION = 3,          -- segundos de suspension sobre el atacante y
+	                              -- duracion de la ventana de peligro del retarget
+	DODGE_COOLDOWN = 1,          -- segundos minimos entre dodges
+	DODGE_POLL_INTERVAL = 0.2,  -- sondeo de respaldo de animaciones en curso
+	-- Auto Carry (solicitar carry al amigo seleccionado en la UI)
+	CARRY_HEIGHT = 30,          -- studs por encima del amigo donde se coloca
+	                              -- el jugador antes de pedir el carry
+	CARRY_WAIT_TIMEOUT = 10,   -- segundos esperando aceptacion antes de
+	                              -- reintentar la solicitud de carry
+	CARRY_RETRY_DELAY = 3,      -- segundos minimos entre envios de request
+}
+
+-- Toggles de estado del sistema (se controlan desde la GUI):
+-- enabled            -> master switch de todo el movimiento automatico
+-- autoAttackEnabled -> fuerza que el Auto Attack de la topbar este activo
+-- autoCollectEnabled -> Auto Press: ir a los ProximityPrompts y activarlos
+-- autopickupEnabled -> Auto Pick Up: prioriza objetos de DungeonPickups
+local enabled = false
+local autoAttackEnabled = false
+
+-- ==================== Colision ====================
+-- Quita la colision TOTAL del jugador con el workspace:
+-- fuerza CanCollide = false en todas las partes del personaje
+-- en cada frame. Se aplica constantemente porque el Humanoid
+-- reactiva la colision de las partes por si solo.
+-- NOTA: sin este loop, el Humanoid restauraria CanCollide automaticamente.
+-- NOTA: con la colision off el jugador atravesaria el suelo, por eso el
+-- sistema NUNCA destruye el BodyVelocity mientras el auto path este activo
+-- (ver freezeInPlace): mantiene Velocity = 0 para suspenderlo en el aire.
+-- collisionEnabled = true  -> colision desactivada (atraviesa todo)
+-- collisionEnabled = false -> colision normal del juego
+-- (el nombre es contra-intuitivo: true significa "aplicar no-colision")
+local collisionEnabled = true
+
+local function applyNoCollision(char)
+	-- Recorre TODAS las partes del personaje y apaga CanCollide.
+	-- Es idempotente: se puede llamar cada frame sin problema.
+	if not char then
+		return
+	end
+
+	for _, part in ipairs(char:GetDescendants()) do
+		if part:IsA("BasePart") and part.CanCollide then
+			part.CanCollide = false
+		end
+	end
+end
+
+RunService.Heartbeat:Connect(function()
+	if collisionEnabled then
+		local char = LocalPlayer.Character
+		if char then
+			applyNoCollision(char)
+		end
+	end
+end)
+
+-- ==================== Auto Attack (TopbarPlus) ====================
+-- OBJETIVO: mantener activo el sistema "Auto Attack" del juego, cuyo boton
+-- vive en la topbar (libreria Icon de ReplicatedStorage, aka TopbarPlus).
+--
+-- PROBLEMA QUE RESUELVE: el estado del icono (icon.isSelected) NO es fuente
+-- de verdad (puede desincronizarse: el juego puede desactivar el auto attack
+-- internamente, el jugador puede morir, o el icono puede quedar marcado sin
+-- que el ataque este corriendo). Por eso se usa el label AutoAttackState de
+-- CenterNotification como indicador REAL:
+--   Visible == true  -> auto attack activo de verdad
+--   Visible == false -> desactivado (a mano, por fallo o por muerte)
+--
+-- FLUJO: cada 5 segundos, si el label no esta visible y el jugador vive y no
+-- esta en arena, se re-intenta la activacion con deselect + select (esto
+-- fuerza a que el evento "selected" del juego se re-dispare).
+local function getAutoAttackStateLabel()
+	-- Busca PlayerGui.CenterNotification.AutoAttackState.
+	-- Usa FindFirstChild (nunca WaitForChild) para no bloquear el hilo.
+	local playerGui = LocalPlayer:FindFirstChild("PlayerGui")
+	if not playerGui then return nil end
+	local center = playerGui:FindFirstChild("CenterNotification")
+	if not center then return nil end
+	return center:FindFirstChild("AutoAttackState")
+end
+
+local function isPlayerAlive()
+	local char = LocalPlayer.Character
+	if not char then return false end
+	local hum = char:FindFirstChildOfClass("Humanoid")
+	return hum ~= nil and hum.Health > 0
+end
+
+local function tryActivateAutoAttack()
+	if not IconLib then return end
+	local icon = IconLib.getIcon("AutoAttack")
+	if not icon then return end
+
+	-- Si el icono dice seleccionado pero el label real no esta
+	-- visible, hay una desincronizacion: forzar deselect + select
+	-- para que el evento "selected" del juego se re-dispare
+	if icon.isSelected then
+		icon:deselect()
+		task.wait(0.1)
+	end
+	icon:select()
+end
+
+task.spawn(function()
+	while true do
+		if autoAttackEnabled then
+			pcall(function()
+				-- Check SIEMPRE cada 5 segundos: el auto attack esta
+				-- activo solo si AutoAttackState.Visible es true.
+				-- Si es false (desactivado a mano, fallo, o muerte),
+				-- reactivarlo mientras el jugador viva y no este en arena.
+				local label = getAutoAttackStateLabel()
+				if label and not label.Visible then
+					local char = LocalPlayer.Character
+					if isPlayerAlive()
+						and not char:FindFirstChild("InArena") then
+						tryActivateAutoAttack()
+					end
+				end
+			end)
+		end
+		task.wait(5)
+	end
+end)
+
+-- ==================== Estado (BodyVelocity) ====================
+-- El movimiento NO usa Humanoid:MoveTo ni Pathfinding. Usa un BodyVelocity
+-- pegado al HumanoidRootPart que empuja al jugador en linea recta hacia el
+-- objetivo. Solo hay UN BodyVelocity a la vez (moveVelocity).
+--
+-- moveVelocity -> referencia al BodyVelocity actual (o nil si no existe)
+-- currentTarget -> modelo NPC hacia el que se dirige (o nil)
+local moveVelocity = nil
+local currentTarget = nil
+
+-- Destruye el BodyVelocity actual. Solo se llama cuando el auto path se
+-- desactiva por completo o el jugador muere (en esos casos la colision se
+-- restaura y caer es aceptable).
+local function destroyVelocity()
+	if moveVelocity then
+		moveVelocity:Destroy()
+		moveVelocity = nil
+	end
+end
+
+local function ensureVelocity(hrp)
+	if not moveVelocity or not moveVelocity.Parent then
+		destroyVelocity()
+
+		local bv = Instance.new("BodyVelocity")
+		bv.MaxForce = Vector3.new(1e5, 1e5, 1e5)
+		bv.P = 1250
+		bv.Velocity = Vector3.zero
+		bv.Parent = hrp
+		moveVelocity = bv
+	end
+
+	return moveVelocity
+end
+
+-- Congela al jugador en su posicion actual (inclusive en el aire).
+-- Se usa cuando ya no hay nada a donde ir: en vez de destruir el
+-- BodyVelocity (lo que dejaria caer al jugador con la colision off),
+-- se mantiene con Velocity = 0 para que quede suspendido en su sitio.
+local function freezeInPlace(hrp)
+	local bv = ensureVelocity(hrp)
+	bv.Velocity = Vector3.zero
+end
+
+-- ==================== NPC Helpers ====================
+-- Utilidades para trabajar con los NPCs de workspace.NPC.
+-- Cada NPC es un Model con Humanoid; se asume su parte raiz se llama
+-- HumanoidRootPart (o fallando eso, PrimaryPart, o cualquier BasePart).
+
+-- Carpeta que contiene a todos los NPCs del dungeon
+local function getNPCFolder()
+	return workspace:FindFirstChild("NPC")
+end
+
+-- Parte raiz de un NPC (para medir distancias). Busca en orden:
+-- 1. HumanoidRootPart  2. PrimaryPart  3. cualquier BasePart descendiente
+local function getNPCRoot(npc)
+	return npc:FindFirstChild("HumanoidRootPart")
+		or npc.PrimaryPart
+		or npc:FindFirstChildWhichIsA("BasePart", true)
+end
+
+local function isNPCAlive(npc)
+	if not npc or not npc.Parent then
+		return false
+	end
+	local hum = npc:FindFirstChildOfClass("Humanoid")
+	if not hum or hum.Health <= 0 then
+		return false
+	end
+	return getNPCRoot(npc) ~= nil
+end
+
+-- True si el NPC esta por debajo del % de vida configurado
+local function isNPCLowHealth(npc)
+	local hum = npc and npc:FindFirstChildOfClass("Humanoid")
+	if not hum or hum.MaxHealth <= 0 then
+		return false
+	end
+	return hum.Health / hum.MaxHealth <= CONFIG.LOW_HEALTH_THRESHOLD
+end
+
+-- Devuelve el NPC al que ir:
+-- 1. Prioridad: NPC vivo con vida baja (<= 20%) mas cercano (rematar)
+-- 2. Si no hay: NPC vivo mas cercano normal
+local function findTargetNPC(hrpPos)
+	local folder = getNPCFolder()
+	if not folder then
+		return nil
+	end
+
+	local bestLow = nil
+	local bestLowDist = math.huge
+	local best = nil
+	local bestDist = math.huge
+
+	for _, npc in ipairs(folder:GetChildren()) do
+		if npc:IsA("Model") and isNPCAlive(npc) then
+			local root = getNPCRoot(npc)
+			local dist = (root.Position - hrpPos).Magnitude
+
+			if isNPCLowHealth(npc) then
+				if dist < bestLowDist then
+					bestLowDist = dist
+					bestLow = npc
+				end
+			elseif dist < bestDist then
+				bestDist = dist
+				best = npc
+			end
+		end
+	end
+
+	-- Priorizar rematar al de vida baja mas cercano
+	if bestLow then
+		return bestLow
+	end
+
+	return best
+end
+
+-- ==================== Dodge (latigazo de cola, RexWhip2Animation) ====================
+-- OBJETIVO: esquivar el ataque de latigazo de cola de los NPCs desde el
+-- propio NPCPath (sin script externo), manteniendo el auto path activo.
+--
+-- COMO FUNCIONA:
+-- 1. Se vigila el Animator de cada NPC de workspace.NPC (existentes y
+--    futuros). Cuando un NPC reproduce RexWhip2Animation y esta a menos
+--    de DANGER_RADIUS studs del jugador:
+--    - Si hay otro NPC vivo FUERA de ese radio alrededor del atacante,
+--      el jugador retargetea al NPC seguro mas cercano y sigue moviendose
+--      normalmente (el auto path no se detiene, solo cambia de objetivo).
+--    - Si NO hay ningun NPC fuera del radio (p.ej. solo hay un NPC), el
+--      jugador se coloca DODGE_HEIGHT studs por encima del atacante y
+--      queda suspendido DODGE_DURATION segundos con un BodyVelocity de
+--      MaxForce 1e9 (domina sobre el de NPCPath, que es 1e5).
+-- 2. Durante la ventana de peligro (DODGE_DURATION), el main loop fuerza
+--    que el objetivo NPC este siempre fuera del radio del atacante: si el
+--    NPC seguro muere a medias, se busca otro; si no queda ninguno, hover.
+--
+-- ESTADO (dodgeState):
+--  attacker     -> NPC que ejecuto el latigazo (nil = sin peligro activo)
+--  dangerUntil  -> timestamp del fin de la ventana de peligro
+--  hovering     -> true mientras el jugador esta suspendido en el aire
+--  lastDodgeEnd -> timestamp del fin del ultimo hover (cooldown)
+
+local dodgeState = {
+	attacker = nil,
+	dangerUntil = 0,
+	hovering = false,
+	lastDodgeEnd = 0,
+}
+
+-- Ids de animacion que disparan el dodge (con y sin prefijo rbxassetid)
+local DODGE_IDS = {
+	[string.lower(CONFIG.DODGE_ANIMATION_ID)] = true,
+	[string.lower(string.gsub(CONFIG.DODGE_ANIMATION_ID, "rbxassetid://", ""))] = true,
+}
+
+-- True si el track que empieza a reproducirse es el latigazo de cola
+-- (coincidencia por id primaria, por nombre de respaldo)
+local function isDodgeAnimation(track)
+	local anim = track and track.Animation
+	if not anim then
+		return false
+	end
+	local animId = string.lower(tostring(anim.AnimationId))
+	if DODGE_IDS[animId] then
+		return true
+	end
+	return anim.Name == CONFIG.DODGE_ANIMATION_NAME
+end
+
+-- NPC seguro: vivo y cuya raiz esta a MAS de DANGER_RADIUS studs del
+-- atacante (fuera de la zona de peligro del latigazo)
+local function findSafeNPC(hrpPos, attackerRoot)
+	local folder = getNPCFolder()
+	if not folder then
+		return nil
+	end
+
+	local best = nil
+	local bestDist = math.huge
+
+	for _, npc in ipairs(folder:GetChildren()) do
+		if npc:IsA("Model") and isNPCAlive(npc) then
+			local root = getNPCRoot(npc)
+			if root
+				and (root.Position - attackerRoot.Position).Magnitude > CONFIG.DANGER_RADIUS then
+				local dist = (root.Position - hrpPos).Magnitude
+				if dist < bestDist then
+					bestDist = dist
+					best = npc
+				end
+			end
+			end
+	end
+
+	return best
+end
+
+-- Suspende al jugador DODGE_HEIGHT studs por encima del atacante durante
+-- DODGE_DURATION segundos. El BodyVelocity del hover usa MaxForce 1e9 para
+-- dominar sobre el BodyVelocity del NPCPath mientras dura.
+local function startHoverDodge(attackerRoot)
+	if dodgeState.hovering then
+		return false
+	end
+	if os.clock() - dodgeState.lastDodgeEnd < CONFIG.DODGE_COOLDOWN then
+		return false
+	end
+
+	local char = LocalPlayer.Character
+	local hrp = char and char:FindFirstChild("HumanoidRootPart")
+	if not hrp then
+		return false
+	end
+
+	dodgeState.hovering = true
+	dodgeState.dangerUntil = os.clock() + CONFIG.DODGE_DURATION
+
+	-- Colocar al jugador por encima del NPC atacante (por CFrame para
+	-- atravesar cualquier geometria sin importar el estado de colision)
+	hrp.CFrame = CFrame.new(attackerRoot.Position + Vector3.new(0, CONFIG.DODGE_HEIGHT, 0))
+
+	local hover = Instance.new("BodyVelocity")
+	hover.Name = "DodgeHoverVelocity"
+	hover.MaxForce = Vector3.new(1e9, 1e9, 1e9)
+	hover.P = 1250
+	hover.Velocity = Vector3.zero
+	hover.Parent = hrp
+
+	task.spawn(function()
+		task.wait(CONFIG.DODGE_DURATION)
+		hover:Destroy()
+		dodgeState.hovering = false
+		dodgeState.lastDodgeEnd = os.clock()
+		dodgeState.attacker = nil
+	end)
+
+	return true
+end
+
+-- Reaccion al latigazo de cola de un NPC. Solo actua si:
+-- - el auto path esta activado (enabled)
+-- - no esta ya esquivando y paso el cooldown
+-- - el atacante esta a menos de DANGER_RADIUS studs del jugador
+local function onWhipAnimation(npcModel)
+	if not enabled or dodgeState.hovering then
+		return
+	end
+	if os.clock() - dodgeState.lastDodgeEnd < CONFIG.DODGE_COOLDOWN then
+		return
+	end
+
+	local char = LocalPlayer.Character
+	local hrp = char and char:FindFirstChild("HumanoidRootPart")
+	if not hrp then
+		return
+	end
+
+	local attackerRoot = getNPCRoot(npcModel)
+	if not attackerRoot then
+		return
+	end
+
+	-- Solo esquivar si el atacante esta cerca del jugador
+	if (attackerRoot.Position - hrp.Position).Magnitude > CONFIG.DANGER_RADIUS then
+		return
+	end
+
+	dodgeState.attacker = npcModel
+	dodgeState.dangerUntil = os.clock() + CONFIG.DODGE_DURATION
+
+	-- Prioridad 1: ir a por un NPC que este FUERA del radio de peligro
+	local safe = findSafeNPC(hrp.Position, attackerRoot)
+	if safe then
+		currentTarget = safe
+		return
+	end
+
+	-- Prioridad 2: no hay NPC seguro (p.ej. solo hay un NPC) -> hover
+	-- encima del atacante
+	startHoverDodge(attackerRoot)
+end
+
+-- ==================== Vigilancia de animaciones (dodge) ====================
+-- Conecta la deteccion al Animator de un NPC. Animator.AnimationPlayed se
+-- dispara en el cliente cuando el servidor reproduce una animacion en el
+-- NPC (las animaciones de Humanoids replican a los clientes).
+local function watchNPCAnimator(npcModel)
+	if not npcModel or not npcModel.Parent then
+		return
+	end
+	local humanoid = npcModel:FindFirstChildOfClass("Humanoid")
+	if not humanoid then
+		return
+	end
+	local animator = humanoid:FindFirstChildOfClass("Animator")
+	if not animator then
+		-- El Animator puede aparecer despues; reintentar una vez
+		task.delay(1, function()
+			if npcModel.Parent then
+				local hum = npcModel:FindFirstChildOfClass("Humanoid")
+				local anim = hum and hum:FindFirstChildOfClass("Animator")
+				if anim then
+					watchNPCAnimator(npcModel)
+				end
+			end
+		end)
+		return
+	end
+
+	animator.AnimationPlayed:Connect(function(track)
+		if isDodgeAnimation(track) then
+			onWhipAnimation(npcModel)
+		end
+	end)
+end
+
+-- Vigilar NPCs existentes y futuros de workspace.NPC
+local function setupDodgeWatchers()
+	local folder = getNPCFolder()
+	if folder then
+		for _, npc in ipairs(folder:GetChildren()) do
+			watchNPCAnimator(npc)
+		end
+		folder.ChildAdded:Connect(watchNPCAnimator)
+	else
+		-- La carpeta puede crearse mas tarde durante el juego
+		workspace.ChildAdded:Connect(function(child)
+			if child.Name == "NPC" then
+				for _, npc in ipairs(child:GetChildren()) do
+					watchNPCAnimator(npc)
+			end
+				child.ChildAdded:Connect(watchNPCAnimator)
+			end
+		end)
+	end
+end
+
+setupDodgeWatchers()
+
+-- Respaldo por si AnimationPlayed no replicara: sondeo ligero cada
+-- DODGE_POLL_INTERVAL de los tracks en reproduccion de cada NPC.
+task.spawn(function()
+	while true do
+		task.wait(CONFIG.DODGE_POLL_INTERVAL)
+		if enabled and not dodgeState.hovering then
+			local folder = getNPCFolder()
+			if folder then
+				for _, npc in ipairs(folder:GetChildren()) do
+					local humanoid = npc:FindFirstChildOfClass("Humanoid")
+					local animator = humanoid
+					and humanoid:FindFirstChildOfClass("Animator")
+				if animator then
+					for _, track in ipairs(animator:GetPlayingAnimationTracks()) do
+						if isDodgeAnimation(track) then
+						onWhipAnimation(npc)
+						break
+					end
+					end
+				end
+				end
+			end
+		end
+	end
+end)
+
+-- ==================== Auto Recoger (ProximityPrompts) ====================
+-- OBJETIVO: encontrar TODOS los ProximityPrompts habilitados en el workspace,
+-- ir al mas cercano y activarlo (InputHoldBegin/End) hasta resolverlo.
+--
+-- VARIABLES:
+--  autoCollectEnabled -> toggle de la GUI (Auto Press)
+--  promptTarget       -> prompt al que se dirige / esta activando ahora
+--  holdingPrompt      -> true mientras hay un thread esperando que el prompt
+--                        se resuelva (evita lanzar activaciones duplicadas)
+--  lastPromptScan     -> timestamp del ultimo escaneo completo
+--  activePrompts      -> lista de prompts disponibles (refresco cada 1 seg)
+--  collectedPrompts  -> set de prompts ya resueltos en esta ronda (prompt -> true)
+local autoCollectEnabled = false
+local autopickupEnabled = false
+local promptTarget = nil
+local holdingPrompt = false
+local lastPromptScan = 0
+local activePrompts = {}
+local collectedPrompts = {}
+
+-- Posicion mundial de un ProximityPrompt segun su parent o adornee.
+-- NOTA: un prompt no tiene Position propia; hay que deducirla de donde
+-- esta adherido. Devuelve nil si no se puede deducir (y ese prompt se ignora).
+local function getPromptPosition(prompt)
+	local parent = prompt.Parent
+	if parent then
+		if parent:IsA("BasePart") then
+			return parent.Position
+		elseif parent:IsA("Attachment") then
+			return parent.WorldPosition
+		elseif parent:IsA("Model") and parent.PrimaryPart then
+			return parent.PrimaryPart.Position
+		end
+	end
+
+	local adornee = prompt.Adornee
+	if adornee then
+		if adornee:IsA("BasePart") then
+			return adornee.Position
+		elseif adornee:IsA("Attachment") then
+			return adornee.WorldPosition
+		end
+	end
+
+	return nil
+end
+
+local function isPromptValid(prompt)
+	if not prompt or not prompt.Parent or not prompt.Enabled then
+		return false
+	end
+	if collectedPrompts[prompt] then
+		return false
+	end
+	return getPromptPosition(prompt) ~= nil
+end
+
+-- Escanear todo el workspace buscando ProximityPrompts activos
+local function scanPrompts()
+	local available = {}
+	local totalEnabled = 0
+
+	for _, desc in ipairs(workspace:GetDescendants()) do
+		if desc:IsA("ProximityPrompt") and desc.Enabled then
+			totalEnabled = totalEnabled + 1
+
+			if not collectedPrompts[desc] and getPromptPosition(desc) then
+				table.insert(available, desc)
+			end
+		end
+	end
+
+	-- Si ya se recogieron todos los prompts activos, reiniciar el historial
+	-- para poder recogerlos de nuevo si se reactivan mas tarde
+	if #available == 0 and totalEnabled > 0 then
+		collectedPrompts = {}
+		for _, desc in ipairs(workspace:GetDescendants()) do
+			if desc:IsA("ProximityPrompt") and desc.Enabled and getPromptPosition(desc) then
+				table.insert(available, desc)
+			end
+		end
+	end
+
+	activePrompts = available
+end
+
+local function findNearestPrompt(hrpPos)
+	local best = nil
+	local bestDist = math.huge
+
+	for _, prompt in ipairs(activePrompts) do
+		if isPromptValid(prompt) then
+			local pos = getPromptPosition(prompt)
+			local dist = (pos - hrpPos).Magnitude
+			if dist < bestDist then
+				bestDist = dist
+				best = prompt
+			end
+		end
+	end
+
+	return best
+end
+
+-- ==================== Detector de Areas (DungeonMap) ====================
+-- Estructura del mapa esperada:
+--   workspace.DungeonMap.<NombreMinimapa>.Areas.Area1/2/3.Bounds
+--   (Bounds = Part invisible que delimita el area; su centro es el punto
+--    al que se navega al completar el evento de prompts)
+-- Cada minimapa (City, Rainbow, Volcano, etc.) es una carpeta con:
+--   Areas/AreaN/  -> Bounds, EnemySpawns, PickupSpots, PlayerSpot...
+--   Goals/        -> Switches (con los prompts), NestSpot
+--
+-- AREA_NAMES: flujo fijo Area1 -> Area2 -> Area3. Despues de Area3 el
+-- propio juego cambia de minimapa (no es responsabilidad de este script).
+local AREA_NAMES = {"Area1", "Area2", "Area3"}
+
+local function getDungeonMap()
+	return workspace:FindFirstChild("DungeonMap")
+end
+
+-- Devuelve map, areaName y areaFolder segun la posicion del jugador.
+-- Un jugador esta "en un area" si su X/Z cae dentro del rectangulo del Bounds
+-- (la altura Y NO se comprueba, solo el plano horizontal).
+-- NOTA: entre dos areas consecutivas hay un hueco de ~40 studs (donde estan
+-- los portones divisores) que NO pertenece a ningun Bounds: en ese hueco
+-- esta funcion devuelve nil. Por eso la progresion guarda la ULTIMA area
+-- conocida (flowState.lastMap/lastAreaName) en vez de depender de la
+-- posicion instantanea del jugador al momento de la transicion.
+local function getCurrentArea(hrpPos)
+	local dm = getDungeonMap()
+	if not dm then return nil end
+	for _, map in ipairs(dm:GetChildren()) do
+		if map:IsA("Folder") and map:FindFirstChild("Areas") then
+			for _, areaName in ipairs(AREA_NAMES) do
+				local area = map.Areas:FindFirstChild(areaName)
+				local bounds = area and area:FindFirstChild("Bounds")
+				if bounds then
+					local half = bounds.Size / 2
+					local p = bounds.Position
+					if hrpPos.X >= p.X - half.X and hrpPos.X <= p.X + half.X
+						and hrpPos.Z >= p.Z - half.Z and hrpPos.Z <= p.Z + half.Z then
+						return map, areaName, area
+					end
+				end
+			end
+			end
+	end
+	return nil
+end
+
+-- Siguiente area en el flujo: Area1 -> Area2 -> Area3.
+-- Devuelve nextName, nextAreaFolder o nil,nil si ya esta en la ultima
+-- (despues de Area3 el juego cambia de minimapa solo).
+local function getNextArea(map, areaName)
+	if not map then return nil end
+	local idx = table.find(AREA_NAMES, areaName)
+	if not idx or idx >= #AREA_NAMES then return nil end
+	local nextName = AREA_NAMES[idx + 1]
+	local area = map.Areas:FindFirstChild(nextName)
+	if area then return nextName, area end
+	return nil
+end
+
+-- Punto de entrada de un area: PlayerSpot si existe, si no el centro del
+-- Bounds. (NOTA: en la progresion se usa directamente el centro del Bounds,
+-- esta funcion queda como utilidad general).
+local function getAreaMovePoint(area)
+	local spot = area:FindFirstChild("PlayerSpot")
+	if spot then return spot.Position end
+	local bounds = area:FindFirstChild("Bounds")
+	if bounds then return bounds.Position end
+	return nil
+end
+
+-- Nest activo: cualquier model dentro del NestSpot (del minimapa del jugador
+-- primero, luego cualquier otro) que tenga un Humanoid vivo. El model puede
+-- llamarse distinto a "Nest", asi que se busca el Humanoid directamente.
+-- NOTA: FindFirstChildOfClass(..., true) busca en TODOS los descendientes
+-- del NestSpot, no solo en sus hijos directos.
+local function getActiveNestFromSpot(nestSpot)
+	if not nestSpot then return nil end
+	local hum = nestSpot:FindFirstChildOfClass("Humanoid", true)
+	if hum then
+		local model = hum.Parent
+		if model and hum.Health > 0 and getNPCRoot(model) then
+			return model
+		end
+	end
+	return nil
+end
+
+local function getActiveNest(hrpPos)
+	local dm = getDungeonMap()
+	if not dm then return nil end
+
+	-- Priorizar el NestSpot del minimapa donde esta el jugador
+	local map = getCurrentArea(hrpPos)
+	if map then
+		local goals = map:FindFirstChild("Goals")
+		local nestSpot = goals and goals:FindFirstChild("NestSpot")
+		local nest = getActiveNestFromSpot(nestSpot)
+		if nest then return nest end
+	end
+
+	-- Fallback: revisar todos los minimapas
+	for _, map in ipairs(dm:GetChildren()) do
+		if map:IsA("Folder") then
+			local goals = map:FindFirstChild("Goals")
+			local nestSpot = goals and goals:FindFirstChild("NestSpot")
+			local nest = getActiveNestFromSpot(nestSpot)
+			if nest then return nest end
+		end
+	end
+	return nil
+end
+
+-- ==================== Progresion de Areas ====================
+-- COMO FUNCIONA EL EVENTO DEL DUNGEON (supuesto del script):
+--  1. El jugador limpia la ronda de enemigos del area.
+--  2. El juego habilita ProximityPrompts (los Switches del puzzle) en el area.
+--  3. El jugador los activa todos; al resolverlos el juego los pone en
+--     Enabled = false.
+--  4. Este script detecta ese "todos deshabilitados" y navega UNA sola vez
+--     al CENTRO del Bounds del siguiente area (alli aparece el Nest, que
+--     luego tendra prioridad absoluta por su propio detector).
+--
+-- ESTADO (flowState):
+--  sawPrompts     -> true cuando se vieron prompts habilitados (ronda limpia)
+--  centerTarget   -> Vector3 del centro a donde navegar (nil = no activo).
+--                    Al llegar se pone en nil (va UNA sola vez, no en loop)
+--  lastCheck      -> timestamp del ultimo chequeo (throttle de 0.25s)
+--  lastMap / lastAreaName -> ULTIMIMA area en la que estuvo el jugador dentro
+--                    de un Bounds. NOTA: se usa en la transicion porque entre
+--                    areas hay un hueco de ~40 studs (portones) donde
+--                    getCurrentArea devuelve nil; usar la posicion instantanea
+--                    provocaba que el trigger se perdiera para siempre.
+local flowState = {
+	sawPrompts = false,
+	centerTarget = nil,
+	lastCheck = 0,
+	-- Ultimo area conocida del jugador (se actualiza cada vez que
+	-- esta dentro de un Bounds). Se usa en la transicion porque el
+	-- jugador puede estar en el hueco entre areas (portones) justo
+	-- cuando el ultimo prompt se resuelve, y ahi getCurrentArea
+	-- devolveria nil y el trigger se perdia para siempre.
+	lastMap = nil,
+	lastAreaName = nil,
+}
+
+-- Cuenta TODOS los ProximityPrompts habilitados en el workspace completo.
+-- NOTA: escanea todos los descendientes del workspace cada vez (throttled
+-- a 0.25s por lastCheck). El evento se considera resuelto cuando esto da 0.
+local function countEnabledPrompts()
+	local count = 0
+	for _, desc in ipairs(workspace:GetDescendants()) do
+		if desc:IsA("ProximityPrompt") and desc.Enabled then
+			count = count + 1
+		end
+	end
+	return count
+end
+
+local function updateAreaFlow(hrpPos, now)
+	if flowState.centerTarget then
+		return
+	end
+	if now - flowState.lastCheck < 0.25 then
+		return
+	end
+	flowState.lastCheck = now
+
+	-- Registrar el area actual siempre que el jugador este dentro de
+	-- un Bounds (no solo en el momento de la transicion)
+	local map, areaName = getCurrentArea(hrpPos)
+	if map and areaName then
+		if flowState.lastAreaName ~= areaName or flowState.lastMap ~= map then
+			print("[NPCPath] Area actual: " .. map.Name .. "." .. areaName)
+		end
+		flowState.lastMap = map
+		flowState.lastAreaName = areaName
+	end
+
+	local count = countEnabledPrompts()
+	if count > 0 then
+		-- Hay prompts activos: la ronda se limpio y el puzzle esta disponible
+		if not flowState.sawPrompts then
+			print("[NPCPath] Prompts detectados (" .. count .. " habilitados)")
+		end
+		flowState.sawPrompts = true
+	elseif flowState.sawPrompts then
+		-- Todos los prompts quedaron resueltos (Enabled = false):
+		-- ir al CENTRO del Bounds de la siguiente area, una sola vez.
+		-- Se usa el ULTIMO area conocida, no la posicion actual.
+		local knownMap = flowState.lastMap
+		local knownName = flowState.lastAreaName
+
+		if not knownMap or not knownName or not knownMap.Parent then
+			-- Sin area conocida: NO consumir el trigger, esperar a conocerla
+			print("[NPCPath] Prompts resueltos pero sin area conocida, esperando...")
+			return
+		end
+
+		flowState.sawPrompts = false
+
+		local nextName, nextArea = getNextArea(knownMap, knownName)
+		if not nextArea then
+			-- Era la ultima area del minimapa: no hay siguiente
+			print("[NPCPath] Evento completado en " .. knownMap.Name .. "." .. knownName .. " (ultima area, no hay siguiente)")
+			return
+		end
+
+		local bounds = nextArea:FindFirstChild("Bounds")
+		if bounds then
+			flowState.centerTarget = bounds.Position
+			print("[NPCPath] Evento completado: yendo al centro de " .. knownMap.Name .. "." .. nextName .. " @ " .. tostring(bounds.Position))
+		else
+			print("[NPCPath] ALERTA: " .. knownMap.Name .. "." .. nextName .. " no tiene Bounds")
+		end
+	end
+end
+
+-- ==================== Auto Carry ====================
+-- OBJETIVO: pedirle carry a un amigo seleccionado de la lista de la GUI.
+--
+-- FLUJO (gestionado en el main loop, prioridad justo debajo del dodge):
+--  1. moving  -> volar a CARRY_HEIGHT (30) studs por encima del amigo
+--  2. Al llegar -> enviar UNA request: CarryEvent:FireServer(amigo,
+--     "request_carry") y pasar a fase "waiting"
+--  3. waiting -> mantenerse sobre el amigo esperando la aceptacion;
+--     si pasan CARRY_WAIT_TIMEOUT (10s) sin aceptar, volver a "moving"
+--     y reintentar (respetando CARRY_RETRY_DELAY entre envios)
+--  4. Si el amigo acepta (queda sentado / Seat con Occupant) -> PAUSA:
+--     el auto path se congela mientras dura el carry
+--  5. Si el amigo muere o suelta el carry -> reactivar el ciclo (moving)
+--
+-- ESTADO (carryState):
+--  phase         -> "idle" | "moving" | "waiting" (idle se comporta como
+--                   moving: el ciclo arranca en cuanto hay amigo valido)
+--  requestSentAt -> timestamp del envio de la request en espera
+--  lastRequestAt -> timestamp del ultimo envio (cooldown de reintento)
+
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local autoCarryEnabled = false
+local carryFriend = nil -- Player seleccionado en la lista de la GUI
+
+local carryState = {
+	phase = "idle",
+	requestSentAt = 0,
+	lastRequestAt = 0,
+}
+
+-- CarryEvent vive en ReplicatedStorage.Events; puede replicar tarde
+-- asi que se busca perezosamente en cada uso (nunca WaitForChild bloqueante)
+local function getCarryEvent()
+	local events = ReplicatedStorage:FindFirstChild("Events")
+	if not events then return nil end
+	return events:FindFirstChild("CarryEvent")
+end
+
+-- Parte raiz del personaje del amigo
+local function getFriendRoot(player)
+	local char = player and player.Character
+	if not char then return nil end
+	return char:FindFirstChild("HumanoidRootPart")
+		or char:FindFirstChildWhichIsA("BasePart")
+end
+
+local function isFriendAlive(player)
+	local char = player and player.Character
+	if not char then return false end
+	local hum = char:FindFirstChildOfClass("Humanoid")
+	return hum ~= nil and hum.Health > 0
+end
+
+-- Carry activo: el amigo esta siendo cargado. Se detecta de dos formas
+-- (los sistemas de carry parentan el Seat al carrier o al carried):
+--  a) Humanoid.Sit = true con SeatPart asignado en el personaje del amigo
+--  b) un Seat en el personaje del jugador local cuyo Occupant es el amigo
+local function isFriendBeingCarried(player)
+	local char = player and player.Character
+	if not char then return false end
+
+	local hum = char:FindFirstChildOfClass("Humanoid")
+	if hum and hum.Sit and hum.SeatPart then
+		return true
+	end
+
+	for _, desc in ipairs(char:GetDescendants()) do
+		if desc:IsA("Seat") and desc.Occupant then
+			return true
+		end
+	end
+
+	local myChar = LocalPlayer.Character
+	if myChar and hum then
+		for _, desc in ipairs(myChar:GetDescendants()) do
+			if desc:IsA("Seat") and desc.Occupant and desc.Occupant.Parent == char then
+				return true
+			end
+		end
+	end
+
+	return false
+end
+
+-- Envia la solicitud de carry al servidor (una sola vez por intento)
+local function sendCarryRequest(player)
+	local ev = getCarryEvent()
+	if not ev then
+		return false
+	end
+	ev:FireServer(player, "request_carry")
+	carryState.lastRequestAt = os.clock()
+	return true
+end
+
+-- ==================== Main Loop ====================
+-- Corre en cada Heartbeat mientras enabled == true. El orden de los bloques
+-- dentro ES el orden de prioridad (ver encabezado del script):
+--   1. Validar personaje vivo (si no, destruir velocity y salir)
+--   2. Auto Pick Up (DungeonPickups)      -> return al activarse
+--   3. Progresion de areas (centro)       -> return al activarse
+--   4. Nest activo                        -> return al activarse
+--   5. Prompt mas cercano (Auto Press)    -> return al activarse
+--   6. NPC mas cercano / freezeInPlace
+-- NOTA: cada bloque que "toma el control" hace return para que los bloques de
+-- menor prioridad no sobreescriban la velocidad en ese frame.
+
+local lastScan = 0
+
+RunService.Heartbeat:Connect(function()
+	if not enabled then
+		destroyVelocity()
+		currentTarget = nil
+		promptTarget = nil
+		return
+	end
+
+	local char = LocalPlayer.Character
+	local hrp = char and char:FindFirstChild("HumanoidRootPart")
+	local humanoid = char and char:FindFirstChildOfClass("Humanoid")
+
+	if not hrp or not humanoid or humanoid.Health <= 0 then
+		destroyVelocity()
+		currentTarget = nil
+		return
+	end
+
+	local now = os.clock()
+
+	-- ==================== Dodge: hover activo ====================
+	-- Mientras el jugador esta suspendido encima del atacante, el dodge
+	-- domina: su BodyVelocity (MaxForce 1e9) gana al de NPCPath (1e5) y
+	-- este loop no toca la velocidad para no pelear con el hover.
+	if dodgeState.hovering then
+		return
+	end
+
+	-- ==================== Auto Carry ====================
+	-- Prioridad sobre pickups, prompts y NPCs. Mientras el autocarry este
+	-- activo con un amigo valido, este bloque toma el control del frame.
+	if autoCarryEnabled and carryFriend then
+		if carryFriend.Parent == nil then
+			-- El amigo se fue del juego: soltar seleccion y resetear
+			carryFriend = nil
+			carryState.phase = "idle"
+		elseif not isFriendAlive(carryFriend) then
+			-- Amigo muerto: pausa (congelado) y volver a fase moving para
+			-- reintentar cuando respawnee
+			carryState.phase = "moving"
+			freezeInPlace(hrp)
+			return
+		elseif isFriendBeingCarried(carryFriend) then
+			-- Ya lo estamos cargando: PAUSA total del auto path mientras
+			-- dure el carry (al soltarlo o morir el amigo, el ciclo se
+			-- reactiva solo en el siguiente frame)
+			carryState.phase = "idle"
+			freezeInPlace(hrp)
+			return
+		else
+			local friendRoot = getFriendRoot(carryFriend)
+			if friendRoot then
+				local goal = friendRoot.Position + Vector3.new(0, CONFIG.CARRY_HEIGHT, 0)
+			local dist = (goal - hrp.Position).Magnitude
+			local bv = ensureVelocity(hrp)
+
+				if carryState.phase == "waiting" then
+					-- Esperando aceptacion: seguimos sobre el amigo por si
+					-- acepta tarde (no nos alejamos en plena espera)
+					if dist <= CONFIG.ARRIVE_DISTANCE then
+						bv.Velocity = Vector3.zero
+				else
+						local dir = goal - hrp.Position
+						if dir.Magnitude > 0 then
+							bv.Velocity = dir.Unit * CONFIG.SPEED
+						end
+				end
+
+					-- Timeout: no acepto en CARRY_WAIT_TIMEOUT -> reintentar
+					if now - carryState.requestSentAt >= CONFIG.CARRY_WAIT_TIMEOUT then
+					carryState.phase = "moving"
+				end
+				return
+			end
+
+				-- Fase moving (o idle): acercarse a 30 studs encima del amigo
+				if dist <= CONFIG.ARRIVE_DISTANCE then
+					bv.Velocity = Vector3.zero
+
+					-- Llego encima del amigo: enviar la request (una sola,
+					-- respetando el cooldown de reintento)
+					if now - carryState.lastRequestAt >= CONFIG.CARRY_RETRY_DELAY then
+						if sendCarryRequest(carryFriend) then
+							carryState.requestSentAt = now
+							carryState.phase = "waiting"
+						end
+					end
+				else
+					local dir = goal - hrp.Position
+					if dir.Magnitude > 0 then
+						bv.Velocity = dir.Unit * CONFIG.SPEED
+					end
+				end
+				return
+			end
+		end
+	end
+
+	-- ==================== Auto Recoger ====================
+	if autoCollectEnabled then
+		if now - lastPromptScan >= CONFIG.PROMPT_SCAN_INTERVAL then
+			lastPromptScan = now
+			scanPrompts()
+		end
+
+		if promptTarget and not isPromptValid(promptTarget) then
+			promptTarget = nil
+		end
+
+		if not promptTarget then
+			promptTarget = findNearestPrompt(hrp.Position)
+		end
+	else
+		promptTarget = nil
+	end
+
+	-- ==================== Auto Pickup (DungeonPickups) ====================
+	-- Prioridad maxima: cualquier cosa que aparezca en DungeonPickups
+	-- (drops del dungeon: gemas, huevos, etc.). Mientras haya algo ahi, se
+	-- ignoran NPCs, prompts y Nest. Se revisa cada frame porque los drops
+	-- pueden aparecer en cualquier momento.
+	-- NOTA: al elegir el mejor drop se limpia promptTarget y currentTarget
+	-- para que los estados de menor prioridad no interfieran.
+	if autopickupEnabled then
+		local pickupFolder = workspace:FindFirstChild("DungeonPickups")
+		if pickupFolder and #pickupFolder:GetChildren() > 0 then
+			local best = nil
+			local bestPos = nil
+			local bestDist = math.huge
+
+			for _, obj in ipairs(pickupFolder:GetChildren()) do
+				local pos = nil
+				if obj:IsA("BasePart") then
+					pos = obj.Position
+				elseif obj:IsA("Model") then
+					local root = getNPCRoot(obj)
+					pos = root and root.Position
+				end
+				if pos then
+					local d = (pos - hrp.Position).Magnitude
+					if d < bestDist then
+						bestDist = d
+					best = obj
+					bestPos = pos
+					end
+				end
+			end
+
+			if best then
+				promptTarget = nil
+				currentTarget = nil
+
+				local bv = ensureVelocity(hrp)
+				if bestDist <= CONFIG.ARRIVE_DISTANCE then
+					bv.Velocity = Vector3.zero
+				else
+					local direction = bestPos - hrp.Position
+					if direction.Magnitude > 0 then
+						bv.Velocity = direction.Unit * CONFIG.SPEED
+					end
+				end
+				return
+			end
+		end
+	end
+
+	-- ==================== Ir al centro de la siguiente area ====================
+	-- Se activa SOLO una vez por area completada (flowState.centerTarget se
+	-- limpia al llegar). Mientras navega al centro, limpia promptTarget y
+	-- currentTarget para que nada de menor prioridad interrumpa.
+	-- NOTA: se usa ARRIVE_DISTANCE como tolerancia de llegada.
+	updateAreaFlow(hrp.Position, now)
+	if flowState.centerTarget then
+		local bv = ensureVelocity(hrp)
+		local direction = flowState.centerTarget - hrp.Position
+
+		if direction.Magnitude <= CONFIG.ARRIVE_DISTANCE then
+			-- Llego al centro del Bounds: se acabo este estado (solo una vez)
+			flowState.centerTarget = nil
+			bv.Velocity = Vector3.zero
+		else
+			promptTarget = nil
+			currentTarget = nil
+			bv.Velocity = direction.Unit * CONFIG.SPEED
+		end
+		return
+	end
+
+	-- ==================== Nest (prioridad absoluta) ====================
+	-- Si el Nest tiene un Humanoid vivo, ir SI O SI hacia el,
+	-- ignorando prompts y todo otro NPC hasta matarlo.
+	-- NOTA: el Nest aparece en el centro del area al completar el evento de
+	-- prompts; por eso la progresion lleva al jugador justo ahi.
+	local activeNest = getActiveNest(hrp.Position)
+	if activeNest then
+		local nestRoot = getNPCRoot(activeNest)
+		if nestRoot then
+			promptTarget = nil
+			currentTarget = activeNest
+
+			local bv = ensureVelocity(hrp)
+			local nestDist = (nestRoot.Position - hrp.Position).Magnitude
+			if nestDist <= CONFIG.ARRIVE_DISTANCE then
+				bv.Velocity = Vector3.zero
+			else
+				local direction = nestRoot.Position - hrp.Position
+				if direction.Magnitude > 0 then
+					bv.Velocity = direction.Unit * CONFIG.SPEED
+				end
+			end
+			return
+		end
+	end
+
+	-- Los prompts activos tienen prioridad sobre los NPCs (solo si
+	-- Auto Press esta activado y hay un prompt objetivo valido).
+	-- Se considera "al alcance" si la distancia es <= min(MaxActivationDistance
+	-- del propio prompt, PROMPT_ARRIVE_DISTANCE de la config).
+	-- Al estar al alcance: se queda quieto y un thread aparte hace
+	-- InputHoldBegin -> espera HoldDuration + 0.2s -> InputHoldEnd.
+	-- NOTA (holdingPrompt): evita lanzar dos activaciones del mismo prompt;
+	--   el prompt se libera (promptTarget = nil) solo cuando Triggered se
+	--   disparo, el prompt quedo deshabilitado, o hubo timeout de 3s.
+	-- NOTA (collectedPrompts): el prompt resuelto se marca para no volver a
+	--   buscarlo en esta ronda; scanPrompts reinicia la tabla si todos los
+	--   prompts disponibles ya fueron recogidos.
+	if autoCollectEnabled and promptTarget then
+		currentTarget = nil
+
+		local pos = getPromptPosition(promptTarget)
+		local dist = (pos - hrp.Position).Magnitude
+
+		if dist <= math.min(promptTarget.MaxActivationDistance, CONFIG.PROMPT_ARRIVE_DISTANCE) then
+			-- Esta al alcance: quedarse quieto y activar el prompt
+			local bv = ensureVelocity(hrp)
+			bv.Velocity = Vector3.zero
+
+			if not holdingPrompt then
+				holdingPrompt = true
+
+				local prompt = promptTarget
+				local resolved = false
+
+				-- Detectar cuando el prompt se resuelve de verdad
+				local triggeredConn = prompt.Triggered:Connect(function()
+					resolved = true
+				end)
+
+				task.spawn(function()
+					pcall(function()
+						prompt:InputHoldBegin()
+						task.wait(prompt.HoldDuration + 0.2)
+						prompt:InputHoldEnd()
+					end)
+
+					-- Esperar a que el prompt se resuelva: Triggered,
+					-- que se desactive, o timeout de seguridad
+					local waited = 0
+					while not resolved and prompt.Parent and prompt.Enabled and waited < 3 do
+						task.wait(0.1)
+						waited = waited + 0.1
+					end
+
+					triggeredConn:Disconnect()
+
+					-- Marcar como resuelto solo si se activo o desaparecio
+					if resolved or not prompt.Enabled or not prompt.Parent then
+						collectedPrompts[prompt] = true
+					end
+
+					-- Liberar el objetivo solo cuando ya esta resuelto
+					if promptTarget == prompt then
+						promptTarget = nil
+					end
+					holdingPrompt = false
+				end)
+			end
+
+			return
+		end
+
+		-- Moverse hacia el prompt
+		local direction = pos - hrp.Position
+		local bv = ensureVelocity(hrp)
+
+		if direction.Magnitude > 0 then
+			bv.Velocity = direction.Unit * CONFIG.SPEED
+		else
+			bv.Velocity = Vector3.zero
+		end
+		return
+	end
+
+	-- ==================== Dodge: ventana de peligro del latigazo ====================
+	-- Mientras dura la ventana (DODGE_DURATION desde que se detecto el
+	-- latigazo), el objetivo NPC debe estar FUERA del radio de
+	-- DANGER_RADIUS studs alrededor del atacante. Si el objetivo seguro
+	-- muere o queda dentro del radio, se busca otro NPC seguro; si no
+	-- queda ninguno (p.ej. solo hay un NPC), el jugador se suspende encima
+	-- del atacante con startHoverDodge.
+	if dodgeState.attacker and now >= dodgeState.dangerUntil then
+		dodgeState.attacker = nil -- la ventana de peligro expiro
+	end
+
+	if dodgeState.attacker then
+		local attackerRoot = getNPCRoot(dodgeState.attacker)
+		if attackerRoot and isNPCAlive(dodgeState.attacker) then
+			-- El objetivo actual debe seguir vivo Y estar fuera del radio
+			local curRoot = currentTarget and getNPCRoot(currentTarget)
+			local curSafe = curRoot ~= nil
+				and isNPCAlive(currentTarget)
+				and (curRoot.Position - attackerRoot.Position).Magnitude > CONFIG.DANGER_RADIUS
+
+			if not curSafe then
+				local safe = findSafeNPC(hrp.Position, attackerRoot)
+				if safe then
+					currentTarget = safe
+				else
+					-- Ningun NPC fuera de peligro: hover encima del atacante
+					startHoverDodge(attackerRoot)
+					if dodgeState.hovering then
+						return
+					end
+				end
+			end
+		else
+			dodgeState.attacker = nil -- el atacante murio
+		end
+	end
+
+	-- Revalidar objetivo NPC: si el target murio, buscar el siguiente mas cercano.
+	-- NOTA (anti-salto): si el objetivo actual sigue vivo y no hay nadie con
+	-- vida baja, NO se cambia de objetivo (evita ir saltando entre NPCs
+	-- equidistantes cada SCAN_INTERVAL).
+	if not currentTarget or not isNPCAlive(currentTarget) then
+		currentTarget = nil
+	end
+
+	-- NOTA (dodge): mientras hay una ventana de peligro activa este bloque
+	-- no revalida el objetivo (lo gestiona el bloque del dodge de arriba,
+	-- que nunca elegira un NPC dentro del radio del atacante; sin esto, la
+	-- prioridad de rematar vida baja podria mandar al jugador de vuelta al
+	-- atacante en pleno latigazo).
+	if not dodgeState.attacker
+		and (not currentTarget or now - lastScan >= CONFIG.SCAN_INTERVAL) then
+		lastScan = now
+
+		-- Elegir objetivo: prioriza rematar NPCs con vida baja.
+		-- Si el objetivo actual sigue vivo y no hay nadie con vida baja,
+		-- se mantiene para no abandonarlo a medias.
+		local nearest = findTargetNPC(hrp.Position)
+		if nearest ~= currentTarget then
+			if nearest and isNPCLowHealth(nearest) then
+				-- Hay un NPC con vida baja: cambiar para rematarlo
+				currentTarget = nearest
+			elseif not currentTarget or not isNPCAlive(currentTarget) then
+				-- No hay objetivo actual valido: tomar el nuevo
+				currentTarget = nearest
+			end
+			-- Si el objetivo actual sigue vivo y no hay nadie con vida baja,
+			-- no cambiar (evita saltar entre NPCs)
+		end
+	end
+
+	if not currentTarget then
+		-- Sin objetivo: congelar en el sitio (NUNCA caer, porque con la
+		-- colision off el jugador atravesaria el suelo)
+		freezeInPlace(hrp)
+		return
+	end
+
+	local targetRoot = getNPCRoot(currentTarget)
+	if not targetRoot then
+		currentTarget = nil
+		freezeInPlace(hrp)
+		return
+	end
+
+	local dist = (targetRoot.Position - hrp.Position).Magnitude
+
+	if dist <= CONFIG.ARRIVE_DISTANCE then
+		-- Ya esta al lado del NPC: quedarse quieto mientras sigue vivo
+		local bv = ensureVelocity(hrp)
+		bv.Velocity = Vector3.zero
+		return
+	end
+
+	local direction = targetRoot.Position - hrp.Position
+		local bv = ensureVelocity(hrp)
+
+	if direction.Magnitude > 0 then
+		bv.Velocity = direction.Unit * CONFIG.SPEED
+	else
+		bv.Velocity = Vector3.zero
+	end
+end)
+
+-- ==================== GUI ====================
+-- Panel de control del script, creado por codigo en PlayerGui
+-- (ScreenGui "NPCPathGui", no se destruye al respawn: ResetOnSpawn = false).
+-- Controles (de arriba a abajo):
+--   Status ...... texto del objetivo actual (se refresca cada 0.5s)
+--   Enable ...... master switch del movimiento automatico
+--   Colision .... activa/desactiva la no-colision (ver seccion Colision)
+--   Auto Press .. ir a los ProximityPrompts y activarlos
+--   Auto Pick Up  priorizar objetos de DungeonPickups
+--   Velocidad ... TextBox + OK para cambiar CONFIG.SPEED en vivo
+--   Auto Attack . forzar el Auto Attack de la topbar
+-- Tecla K muestra/oculta el panel. La ventana es arrastrable desde su barra.
+
+local screenGui = Instance.new("ScreenGui")
+screenGui.Name = "NPCPathGui"
+screenGui.ResetOnSpawn = false
+screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+screenGui.Parent = LocalPlayer:WaitForChild("PlayerGui")
+
+local panel = Instance.new("Frame")
+panel.Name = "Panel"
+panel.Size = UDim2.new(0, 220, 0, 368)
+panel.Position = UDim2.new(0.02, 0, 0.15, 0)
+panel.BackgroundColor3 = Color3.fromRGB(28, 28, 34)
+panel.BorderSizePixel = 0
+panel.ClipsDescendants = true
+panel.Parent = screenGui
+
+local panelCorner = Instance.new("UICorner")
+panelCorner.CornerRadius = UDim.new(0, 10)
+panelCorner.Parent = panel
+
+local panelStroke = Instance.new("UIStroke")
+panelStroke.Color = Color3.fromRGB(55, 55, 65)
+panelStroke.Thickness = 1
+panelStroke.Parent = panel
+
+-- Title bar
+local titleBar = Instance.new("Frame")
+titleBar.Name = "TitleBar"
+titleBar.Size = UDim2.new(1, 0, 0, 32)
+titleBar.BackgroundColor3 = Color3.fromRGB(38, 38, 48)
+titleBar.BorderSizePixel = 0
+titleBar.Parent = panel
+
+local titleCorner = Instance.new("UICorner")
+titleCorner.CornerRadius = UDim.new(0, 10)
+titleCorner.Parent = titleBar
+
+local titleFix = Instance.new("Frame")
+titleFix.Size = UDim2.new(1, 0, 0, 10)
+titleFix.Position = UDim2.new(0, 0, 1, -10)
+titleFix.BackgroundColor3 = Color3.fromRGB(38, 38, 48)
+titleFix.BorderSizePixel = 0
+titleFix.Parent = titleBar
+
+local titleLabel = Instance.new("TextLabel")
+titleLabel.Size = UDim2.new(1, -60, 1, 0)
+titleLabel.Position = UDim2.new(0, 10, 0, 0)
+titleLabel.BackgroundTransparency = 1
+titleLabel.Text = "NPC AutoPath"
+titleLabel.TextColor3 = Color3.fromRGB(255, 255, 255)
+titleLabel.Font = Enum.Font.GothamBold
+titleLabel.TextSize = 14
+titleLabel.TextXAlignment = Enum.TextXAlignment.Left
+titleLabel.Parent = titleBar
+
+local hideButton = Instance.new("TextButton")
+hideButton.Size = UDim2.new(0, 25, 0, 25)
+hideButton.Position = UDim2.new(1, -30, 0, 4)
+hideButton.BackgroundColor3 = Color3.fromRGB(50, 50, 60)
+hideButton.Text = "-"
+hideButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+hideButton.Font = Enum.Font.GothamBold
+hideButton.TextSize = 16
+hideButton.Parent = titleBar
+
+local hideCorner = Instance.new("UICorner")
+hideCorner.CornerRadius = UDim.new(0, 5)
+hideCorner.Parent = hideButton
+
+-- Content
+local content = Instance.new("Frame")
+content.Name = "Content"
+content.Size = UDim2.new(1, 0, 1, -32)
+content.Position = UDim2.new(0, 0, 0, 32)
+content.BackgroundTransparency = 1
+content.Parent = panel
+
+-- Status label
+local status = Instance.new("TextLabel")
+status.Name = "Status"
+status.Size = UDim2.new(1, -20, 0, 20)
+status.Position = UDim2.new(0, 10, 0, 8)
+status.BackgroundTransparency = 1
+status.Text = "Estado: DESACTIVADO"
+status.TextColor3 = Color3.fromRGB(200, 80, 80)
+status.Font = Enum.Font.GothamBold
+status.TextSize = 12
+status.TextXAlignment = Enum.TextXAlignment.Left
+status.Parent = content
+
+-- Enable toggle
+local toggleRow = Instance.new("Frame")
+toggleRow.Name = "ToggleRow"
+toggleRow.Size = UDim2.new(1, -20, 0, 28)
+toggleRow.Position = UDim2.new(0, 10, 0, 34)
+toggleRow.BackgroundTransparency = 1
+toggleRow.Parent = content
+
+local toggleLabel = Instance.new("TextLabel")
+toggleLabel.Size = UDim2.new(0.7, 0, 1, 0)
+toggleLabel.BackgroundTransparency = 1
+toggleLabel.Text = "Enable"
+toggleLabel.TextColor3 = Color3.fromRGB(220, 220, 225)
+toggleLabel.Font = Enum.Font.Gotham
+toggleLabel.TextSize = 13
+toggleLabel.TextXAlignment = Enum.TextXAlignment.Left
+toggleLabel.Parent = toggleRow
+
+local toggleBtn = Instance.new("TextButton")
+toggleBtn.Name = "Toggle"
+toggleBtn.Size = UDim2.new(0.24, 0, 0.7, 0)
+toggleBtn.Position = UDim2.new(0.74, 0, 0.15, 0)
+toggleBtn.BackgroundColor3 = Color3.fromRGB(55, 55, 62)
+toggleBtn.Text = ""
+toggleBtn.AutoButtonColor = false
+toggleBtn.Parent = toggleRow
+
+local toggleCorner = Instance.new("UICorner")
+toggleCorner.CornerRadius = UDim.new(1, 0)
+toggleCorner.Parent = toggleBtn
+
+local knob = Instance.new("Frame")
+knob.Size = UDim2.new(0.4, 0, 0.8, 0)
+knob.Position = UDim2.new(0.05, 0, 0.1, 0)
+knob.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+knob.BorderSizePixel = 0
+knob.Parent = toggleBtn
+
+local knobCorner = Instance.new("UICorner")
+knobCorner.CornerRadius = UDim.new(1, 0)
+knobCorner.Parent = knob
+
+local function setToggleVisual(on)
+	toggleBtn.BackgroundColor3 = on
+		and Color3.fromRGB(75, 195, 115)
+		or Color3.fromRGB(55, 55, 62)
+	knob.Position = on
+		and UDim2.new(0.55, 0, 0.1, 0)
+		or UDim2.new(0.05, 0, 0.1, 0)
+end
+
+local function updateStatus()
+	if not enabled then
+		status.Text = "Estado: DESACTIVADO"
+		status.TextColor3 = Color3.fromRGB(200, 80, 80)
+	elseif dodgeState.hovering then
+		status.Text = "Esquivando: suspendido en el aire"
+		status.TextColor3 = Color3.fromRGB(80, 200, 200)
+	elseif dodgeState.attacker and currentTarget then
+		status.Text = "Esquivando hacia: " .. currentTarget.Name
+		status.TextColor3 = Color3.fromRGB(80, 200, 200)
+	elseif autoCarryEnabled and carryFriend then
+		if carryFriend.Parent == nil or not isFriendAlive(carryFriend) then
+			status.Text = "Carry: amigo muerto/fuera, esperando"
+			status.TextColor3 = Color3.fromRGB(200, 160, 80)
+		elseif isFriendBeingCarried(carryFriend) then
+			status.Text = "Carry: cargando a " .. carryFriend.Name
+			status.TextColor3 = Color3.fromRGB(75, 195, 115)
+		elseif carryState.phase == "waiting" then
+			status.Text = "Carry: esperando a " .. carryFriend.Name
+			status.TextColor3 = Color3.fromRGB(80, 200, 200)
+		else
+			status.Text = "Carry: yendo hacia " .. carryFriend.Name
+			status.TextColor3 = Color3.fromRGB(80, 200, 200)
+		end
+	elseif autoCollectEnabled and promptTarget then
+		local name = promptTarget.ObjectText
+		if name == "" then
+			name = (promptTarget.Parent and promptTarget.Parent.Name) or "Prompt"
+		end
+		status.Text = "Recogiendo: " .. name
+		status.TextColor3 = Color3.fromRGB(80, 200, 120)
+	elseif currentTarget then
+		status.Text = "Objetivo: " .. currentTarget.Name
+		status.TextColor3 = Color3.fromRGB(80, 200, 120)
+	else
+		status.Text = "Sin NPCs vivos"
+		status.TextColor3 = Color3.fromRGB(200, 160, 80)
+	end
+end
+
+toggleBtn.MouseButton1Click:Connect(function()
+	enabled = not enabled
+	setToggleVisual(enabled)
+
+	if not enabled then
+		destroyVelocity()
+		currentTarget = nil
+	end
+
+	updateStatus()
+end)
+
+-- Collision toggle
+local collisionRow = Instance.new("Frame")
+collisionRow.Name = "CollisionRow"
+collisionRow.Size = UDim2.new(1, -20, 0, 28)
+collisionRow.Position = UDim2.new(0, 10, 0, 68)
+collisionRow.BackgroundTransparency = 1
+collisionRow.Parent = content
+
+local collisionLabel = Instance.new("TextLabel")
+collisionLabel.Size = UDim2.new(0.7, 0, 1, 0)
+collisionLabel.BackgroundTransparency = 1
+collisionLabel.Text = "Colision"
+collisionLabel.TextColor3 = Color3.fromRGB(220, 220, 225)
+collisionLabel.Font = Enum.Font.Gotham
+collisionLabel.TextSize = 13
+collisionLabel.TextXAlignment = Enum.TextXAlignment.Left
+collisionLabel.Parent = collisionRow
+
+local collisionBtn = Instance.new("TextButton")
+collisionBtn.Name = "Toggle"
+collisionBtn.Size = UDim2.new(0.24, 0, 0.7, 0)
+collisionBtn.Position = UDim2.new(0.74, 0, 0.15, 0)
+collisionBtn.BackgroundColor3 = Color3.fromRGB(55, 55, 62)
+collisionBtn.Text = ""
+collisionBtn.AutoButtonColor = false
+collisionBtn.Parent = collisionRow
+
+local collisionCorner = Instance.new("UICorner")
+collisionCorner.CornerRadius = UDim.new(1, 0)
+collisionCorner.Parent = collisionBtn
+
+local collisionKnob = Instance.new("Frame")
+collisionKnob.Size = UDim2.new(0.4, 0, 0.8, 0)
+collisionKnob.Position = UDim2.new(0.55, 0, 0.1, 0)
+collisionKnob.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+collisionKnob.BorderSizePixel = 0
+collisionKnob.Parent = collisionBtn
+
+local collisionKnobCorner = Instance.new("UICorner")
+collisionKnobCorner.CornerRadius = UDim.new(1, 0)
+collisionKnobCorner.Parent = collisionKnob
+
+local function setCollisionVisual(on)
+	collisionBtn.BackgroundColor3 = on
+		and Color3.fromRGB(75, 195, 115)
+		or Color3.fromRGB(55, 55, 62)
+	collisionKnob.Position = on
+		and UDim2.new(0.55, 0, 0.1, 0)
+		or UDim2.new(0.05, 0, 0.1, 0)
+end
+
+setCollisionVisual(collisionEnabled)
+
+collisionBtn.MouseButton1Click:Connect(function()
+	collisionEnabled = not collisionEnabled
+	setCollisionVisual(collisionEnabled)
+
+	-- Al desactivar, restaurar la colision del HumanoidRootPart
+	-- (el resto de partes las gestiona el Humanoid)
+	if not collisionEnabled then
+		local char = LocalPlayer.Character
+		if char then
+			local hrp = char:FindFirstChild("HumanoidRootPart")
+			if hrp then
+				hrp.CanCollide = true
+			end
+		end
+	end
+end)
+
+-- Auto collect toggle
+local collectRow = Instance.new("Frame")
+collectRow.Name = "CollectRow"
+collectRow.Size = UDim2.new(1, -20, 0, 28)
+collectRow.Position = UDim2.new(0, 10, 0, 102)
+collectRow.BackgroundTransparency = 1
+collectRow.Parent = content
+
+local collectLabel = Instance.new("TextLabel")
+collectLabel.Size = UDim2.new(0.7, 0, 1, 0)
+collectLabel.BackgroundTransparency = 1
+collectLabel.Text = "Auto Press"
+collectLabel.TextColor3 = Color3.fromRGB(220, 220, 225)
+collectLabel.Font = Enum.Font.Gotham
+collectLabel.TextSize = 13
+collectLabel.TextXAlignment = Enum.TextXAlignment.Left
+collectLabel.Parent = collectRow
+
+local collectBtn = Instance.new("TextButton")
+collectBtn.Name = "Toggle"
+collectBtn.Size = UDim2.new(0.24, 0, 0.7, 0)
+collectBtn.Position = UDim2.new(0.74, 0, 0.15, 0)
+collectBtn.BackgroundColor3 = Color3.fromRGB(55, 55, 62)
+collectBtn.Text = ""
+collectBtn.AutoButtonColor = false
+collectBtn.Parent = collectRow
+
+local collectCorner = Instance.new("UICorner")
+collectCorner.CornerRadius = UDim.new(1, 0)
+collectCorner.Parent = collectBtn
+
+local collectKnob = Instance.new("Frame")
+collectKnob.Size = UDim2.new(0.4, 0, 0.8, 0)
+collectKnob.Position = UDim2.new(0.05, 0, 0.1, 0)
+collectKnob.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+collectKnob.BorderSizePixel = 0
+collectKnob.Parent = collectBtn
+
+local collectKnobCorner = Instance.new("UICorner")
+collectKnobCorner.CornerRadius = UDim.new(1, 0)
+collectKnobCorner.Parent = collectKnob
+
+local function setCollectVisual(on)
+	collectBtn.BackgroundColor3 = on
+		and Color3.fromRGB(75, 195, 115)
+		or Color3.fromRGB(55, 55, 62)
+	collectKnob.Position = on
+		and UDim2.new(0.55, 0, 0.1, 0)
+		or UDim2.new(0.05, 0, 0.1, 0)
+end
+
+setCollectVisual(autoCollectEnabled)
+
+collectBtn.MouseButton1Click:Connect(function()
+	autoCollectEnabled = not autoCollectEnabled
+	setCollectVisual(autoCollectEnabled)
+
+	if not autoCollectEnabled then
+		promptTarget = nil
+	end
+end)
+
+-- Auto pickup toggle (DungeonPickups)
+local pickRow = Instance.new("Frame")
+pickRow.Name = "PickRow"
+pickRow.Size = UDim2.new(1, -20, 0, 28)
+pickRow.Position = UDim2.new(0, 10, 0, 136)
+pickRow.BackgroundTransparency = 1
+pickRow.Parent = content
+
+local pickLabel = Instance.new("TextLabel")
+pickLabel.Size = UDim2.new(0.7, 0, 1, 0)
+pickLabel.BackgroundTransparency = 1
+pickLabel.Text = "Auto Pick Up"
+pickLabel.TextColor3 = Color3.fromRGB(220, 220, 225)
+pickLabel.Font = Enum.Font.Gotham
+pickLabel.TextSize = 13
+pickLabel.TextXAlignment = Enum.TextXAlignment.Left
+pickLabel.Parent = pickRow
+
+local pickBtn = Instance.new("TextButton")
+pickBtn.Name = "Toggle"
+pickBtn.Size = UDim2.new(0.24, 0, 0.7, 0)
+pickBtn.Position = UDim2.new(0.74, 0, 0.15, 0)
+pickBtn.BackgroundColor3 = Color3.fromRGB(55, 55, 62)
+pickBtn.Text = ""
+pickBtn.AutoButtonColor = false
+pickBtn.Parent = pickRow
+
+local pickCorner = Instance.new("UICorner")
+pickCorner.CornerRadius = UDim.new(1, 0)
+pickCorner.Parent = pickBtn
+
+local pickKnob = Instance.new("Frame")
+pickKnob.Size = UDim2.new(0.4, 0, 0.8, 0)
+pickKnob.Position = UDim2.new(0.05, 0, 0.1, 0)
+pickKnob.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+pickKnob.BorderSizePixel = 0
+pickKnob.Parent = pickBtn
+
+local pickKnobCorner = Instance.new("UICorner")
+pickKnobCorner.CornerRadius = UDim.new(1, 0)
+pickKnobCorner.Parent = pickKnob
+
+local function setPickVisual(on)
+	pickBtn.BackgroundColor3 = on
+		and Color3.fromRGB(75, 195, 115)
+		or Color3.fromRGB(55, 55, 62)
+	pickKnob.Position = on
+		and UDim2.new(0.55, 0, 0.1, 0)
+		or UDim2.new(0.05, 0, 0.1, 0)
+end
+
+setPickVisual(autopickupEnabled)
+
+pickBtn.MouseButton1Click:Connect(function()
+	autopickupEnabled = not autopickupEnabled
+	setPickVisual(autopickupEnabled)
+end)
+
+-- Speed row
+local speedRow = Instance.new("Frame")
+speedRow.Name = "SpeedRow"
+speedRow.Size = UDim2.new(1, -20, 0, 28)
+speedRow.Position = UDim2.new(0, 10, 0, 170)
+speedRow.BackgroundTransparency = 1
+speedRow.Parent = content
+
+local speedLabel = Instance.new("TextLabel")
+speedLabel.Size = UDim2.new(0.5, 0, 1, 0)
+speedLabel.BackgroundTransparency = 1
+speedLabel.Text = "Velocidad:"
+speedLabel.TextColor3 = Color3.fromRGB(220, 220, 225)
+speedLabel.Font = Enum.Font.Gotham
+speedLabel.TextSize = 13
+speedLabel.TextXAlignment = Enum.TextXAlignment.Left
+speedLabel.Parent = speedRow
+
+local speedBox = Instance.new("TextBox")
+speedBox.Name = "SpeedBox"
+speedBox.Size = UDim2.new(0.28, 0, 0.8, 0)
+speedBox.Position = UDim2.new(0.52, 0, 0.1, 0)
+speedBox.BackgroundColor3 = Color3.fromRGB(40, 40, 50)
+speedBox.Text = tostring(CONFIG.SPEED)
+speedBox.PlaceholderText = "..."
+speedBox.TextColor3 = Color3.fromRGB(255, 255, 255)
+speedBox.PlaceholderColor3 = Color3.fromRGB(120, 120, 130)
+speedBox.Font = Enum.Font.Gotham
+speedBox.TextSize = 13
+speedBox.ClearTextOnFocus = false
+speedBox.Parent = speedRow
+
+local speedCorner = Instance.new("UICorner")
+speedCorner.CornerRadius = UDim.new(0, 6)
+speedCorner.Parent = speedBox
+
+local speedButton = Instance.new("TextButton")
+speedButton.Name = "Apply"
+speedButton.Size = UDim2.new(0.18, 0, 0.8, 0)
+speedButton.Position = UDim2.new(0.82, 0, 0.1, 0)
+speedButton.BackgroundColor3 = Color3.fromRGB(60, 140, 220)
+speedButton.Text = "OK"
+speedButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+speedButton.Font = Enum.Font.GothamBold
+speedButton.TextSize = 12
+speedButton.Parent = speedRow
+
+local speedBtnCorner = Instance.new("UICorner")
+speedBtnCorner.CornerRadius = UDim.new(0, 6)
+speedBtnCorner.Parent = speedButton
+
+local function applySpeed()
+	local value = tonumber(speedBox.Text)
+	if not value or value <= 0 then
+		speedBox.Text = tostring(CONFIG.SPEED)
+		return
+	end
+	CONFIG.SPEED = value
+	speedBox.Text = tostring(value)
+end
+
+speedButton.MouseButton1Click:Connect(applySpeed)
+
+speedBox.FocusLost:Connect(function(enterPressed)
+	if enterPressed then
+		applySpeed()
+	end
+end)
+
+-- Auto Attack toggle (TopbarPlus)
+local atkRow = Instance.new("Frame")
+atkRow.Name = "AutoAttackRow"
+atkRow.Size = UDim2.new(1, -20, 0, 28)
+atkRow.Position = UDim2.new(0, 10, 0, 204)
+atkRow.BackgroundTransparency = 1
+atkRow.Parent = content
+
+local atkLabel = Instance.new("TextLabel")
+atkLabel.Size = UDim2.new(0.7, 0, 1, 0)
+atkLabel.BackgroundTransparency = 1
+atkLabel.Text = "Auto Attack"
+atkLabel.TextColor3 = Color3.fromRGB(220, 220, 225)
+atkLabel.Font = Enum.Font.Gotham
+atkLabel.TextSize = 13
+atkLabel.TextXAlignment = Enum.TextXAlignment.Left
+atkLabel.Parent = atkRow
+
+local atkBtn = Instance.new("TextButton")
+atkBtn.Name = "Toggle"
+atkBtn.Size = UDim2.new(0.24, 0, 0.7, 0)
+atkBtn.Position = UDim2.new(0.74, 0, 0.15, 0)
+atkBtn.BackgroundColor3 = Color3.fromRGB(55, 55, 62)
+atkBtn.Text = ""
+atkBtn.AutoButtonColor = false
+atkBtn.Parent = atkRow
+
+local atkCorner = Instance.new("UICorner")
+atkCorner.CornerRadius = UDim.new(1, 0)
+atkCorner.Parent = atkBtn
+
+local atkKnob = Instance.new("Frame")
+atkKnob.Size = UDim2.new(0.4, 0, 0.8, 0)
+atkKnob.Position = UDim2.new(0.05, 0, 0.1, 0)
+atkKnob.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+atkKnob.BorderSizePixel = 0
+atkKnob.Parent = atkBtn
+
+local atkKnobCorner = Instance.new("UICorner")
+atkKnobCorner.CornerRadius = UDim.new(1, 0)
+atkKnobCorner.Parent = atkKnob
+
+local function setAutoAttackVisual(on)
+	atkBtn.BackgroundColor3 = on
+		and Color3.fromRGB(75, 195, 115)
+		or Color3.fromRGB(55, 55, 62)
+	atkKnob.Position = on
+		and UDim2.new(0.55, 0, 0.1, 0)
+		or UDim2.new(0.05, 0, 0.1, 0)
+end
+
+setAutoAttackVisual(autoAttackEnabled)
+
+atkBtn.MouseButton1Click:Connect(function()
+	autoAttackEnabled = not autoAttackEnabled
+	setAutoAttackVisual(autoAttackEnabled)
+
+	-- Al desactivar, no forzar mas el icono (queda como este)
+	if autoAttackEnabled then
+		pcall(tryActivateAutoAttack)
+	end
+end)
+
+-- Auto Carry toggle + lista de amigos (ScrollingFrame)
+local carryRow = Instance.new("Frame")
+carryRow.Name = "CarryRow"
+carryRow.Size = UDim2.new(1, -20, 0, 28)
+carryRow.Position = UDim2.new(0, 10, 0, 238)
+carryRow.BackgroundTransparency = 1
+carryRow.Parent = content
+
+local carryLabel = Instance.new("TextLabel")
+carryLabel.Size = UDim2.new(0.7, 0, 1, 0)
+carryLabel.BackgroundTransparency = 1
+carryLabel.Text = "Auto Carry"
+carryLabel.TextColor3 = Color3.fromRGB(220, 220, 225)
+carryLabel.Font = Enum.Font.Gotham
+carryLabel.TextSize = 13
+carryLabel.TextXAlignment = Enum.TextXAlignment.Left
+carryLabel.Parent = carryRow
+
+local carryBtn = Instance.new("TextButton")
+carryBtn.Name = "Toggle"
+carryBtn.Size = UDim2.new(0.24, 0, 0.7, 0)
+carryBtn.Position = UDim2.new(0.74, 0, 0.15, 0)
+carryBtn.BackgroundColor3 = Color3.fromRGB(55, 55, 62)
+carryBtn.Text = ""
+carryBtn.AutoButtonColor = false
+carryBtn.Parent = carryRow
+
+local carryCorner = Instance.new("UICorner")
+carryCorner.CornerRadius = UDim.new(1, 0)
+carryCorner.Parent = carryBtn
+
+local carryKnob = Instance.new("Frame")
+carryKnob.Size = UDim2.new(0.4, 0, 0.8, 0)
+carryKnob.Position = UDim2.new(0.05, 0, 0.1, 0)
+carryKnob.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+carryKnob.BorderSizePixel = 0
+carryKnob.Parent = carryBtn
+
+local carryKnobCorner = Instance.new("UICorner")
+carryKnobCorner.CornerRadius = UDim.new(1, 0)
+carryKnobCorner.Parent = carryKnob
+
+local function setCarryVisual(on)
+	carryBtn.BackgroundColor3 = on
+		and Color3.fromRGB(75, 195, 115)
+		or Color3.fromRGB(55, 55, 62)
+	carryKnob.Position = on
+		and UDim2.new(0.55, 0, 0.1, 0)
+		or UDim2.new(0.05, 0, 0.1, 0)
+end
+
+setCarryVisual(autoCarryEnabled)
+
+carryBtn.MouseButton1Click:Connect(function()
+	autoCarryEnabled = not autoCarryEnabled
+	setCarryVisual(autoCarryEnabled)
+
+	if not autoCarryEnabled then
+		carryState.phase = "idle"
+	end
+end)
+
+-- Lista de jugadores: clic en un nombre = seleccionar/deseleccionar amigo
+local carryList = Instance.new("ScrollingFrame")
+carryList.Name = "CarryList"
+carryList.Size = UDim2.new(1, -20, 0, 92)
+carryList.Position = UDim2.new(0, 10, 0, 268)
+carryList.BackgroundColor3 = Color3.fromRGB(34, 34, 40)
+carryList.BorderSizePixel = 0
+carryList.ScrollBarThickness = 4
+carryList.CanvasSize = UDim2.new(0, 0, 0, 0)
+carryList.AutomaticCanvasSize = Enum.AutomaticSize.Y
+carryList.Parent = content
+
+local listCorner = Instance.new("UICorner")
+listCorner.CornerRadius = UDim.new(0, 6)
+listCorner.Parent = carryList
+
+local listLayout = Instance.new("UIListLayout")
+listLayout.Padding = UDim.new(0, 2)
+listLayout.SortOrder = Enum.SortOrder.LayoutOrder
+listLayout.Parent = carryList
+
+local function refreshCarryList()
+	for _, child in ipairs(carryList:GetChildren()) do
+		if child:IsA("TextButton") then
+			child:Destroy()
+		end
+	end
+
+	local order = 0
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if plr ~= LocalPlayer then
+			order = order + 1
+
+			local btn = Instance.new("TextButton")
+			btn.Name = "Friend_" .. plr.Name
+			btn.Size = UDim2.new(1, -8, 0, 22)
+			btn.BackgroundColor3 = (plr == carryFriend)
+				and Color3.fromRGB(75, 195, 115)
+				or Color3.fromRGB(45, 45, 52)
+			btn.Text = "  " .. plr.Name
+			btn.TextColor3 = Color3.fromRGB(230, 230, 235)
+			btn.Font = Enum.Font.Gotham
+			btn.TextSize = 12
+			btn.TextXAlignment = Enum.TextXAlignment.Left
+			btn.AutoButtonColor = false
+			btn.LayoutOrder = order
+			btn.Parent = carryList
+
+			local corner = Instance.new("UICorner")
+			corner.CornerRadius = UDim.new(0, 4)
+			corner.Parent = btn
+
+			btn.MouseButton1Click:Connect(function()
+				if carryFriend == plr then
+					carryFriend = nil -- clic de nuevo = deseleccionar
+				else
+					carryFriend = plr
+					carryState.phase = "moving"
+				end
+				refreshCarryList()
+			end)
+		end
+	end
+end
+
+-- Refresco de la lista cada 2s (jugadores que entran/salen)
+task.spawn(function()
+	while true do
+		if screenGui.Parent then
+			refreshCarryList()
+		else
+			break
+		end
+		task.wait(2)
+	end
+end)
+
+-- Actualizar el status periodicamente para mostrar el objetivo actual
+local statusConn
+task.spawn(function()
+	while true do
+		if screenGui.Parent then
+			if enabled then
+				updateStatus()
+			end
+	else
+			break
+		end
+		task.wait(0.5)
+	end
+end)
+
+-- ==================== Keybinds ====================
+
+UserInputService.InputBegan:Connect(function(input, gameProcessed)
+	if gameProcessed then
+		return
+	end
+
+	-- K = mostrar/ocultar GUI
+	if input.KeyCode == Enum.KeyCode.K then
+		panel.Visible = not panel.Visible
+	end
+end)
+
+hideButton.MouseButton1Click:Connect(function()
+	panel.Visible = false
+end)
+
+-- ==================== Draggable ====================
+
+local dragging = false
+local dragStart = nil
+local startPos = nil
+
+titleBar.InputBegan:Connect(function(input)
+	if input.UserInputType == Enum.UserInputType.MouseButton1
+		or input.UserInputType == Enum.UserInputType.Touch then
+		dragging = true
+		dragStart = input.Position
+		startPos = panel.Position
+	end
+end)
+
+UserInputService.InputChanged:Connect(function(input)
+	if dragging
+		and (input.UserInputType == Enum.UserInputType.MouseMovement
+			or input.UserInputType == Enum.UserInputType.Touch) then
+
+		local delta = input.Position - dragStart
+
+		panel.Position = UDim2.new(
+			startPos.X.Scale,
+			startPos.X.Offset + delta.X,
+			startPos.Y.Scale,
+			startPos.Y.Offset + delta.Y
+		)
+	end
+end)
+
+UserInputService.InputEnded:Connect(function(input)
+	if input.UserInputType == Enum.UserInputType.MouseButton1
+		or input.UserInputType == Enum.UserInputType.Touch then
+		dragging = false
+	end
+end)
