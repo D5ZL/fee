@@ -305,7 +305,7 @@ end
 
 -- Offset vertical (studs en Y) segun el sufijo del nombre del NPC:
 --   *Rex    -> 15 studs por encima
---   *Raptor / *Carno / *Spino -> 10 studs por encima
+--   *Raptor / *Carno / *Spino -> 5 studs por encima
 --   resto   -> 0 (ir al centro normal del NPC)
 -- La comparacion es insensible a mayusculas (p.ej. "Adventuraptor"
 -- termina en "raptor" y cuenta como Raptor).
@@ -319,7 +319,7 @@ local function getNPCVerticalOffset(npc)
 	elseif string.match(name, "raptor$")
 		or string.match(name, "carno$")
 		or string.match(name, "spino$") then
-		return 10
+		return 5
 	end
 	return 0
 end
@@ -1452,11 +1452,12 @@ RunService.Heartbeat:Connect(function()
 			currentTarget = activeNest
 
 			local bv = ensureVelocity(hrp)
-			local nestDist = (nestRoot.Position - hrp.Position).Magnitude
+			local nestGoal = nestRoot.Position + Vector3.new(0, 10, 0)
+			local nestDist = (nestGoal - hrp.Position).Magnitude
 			if nestDist <= CONFIG.ARRIVE_DISTANCE then
 				bv.Velocity = Vector3.zero
 			else
-				local direction = nestRoot.Position - hrp.Position
+				local direction = nestGoal - hrp.Position
 				if direction.Magnitude > 0 then
 					bv.Velocity = direction.Unit * CONFIG.SPEED
 				end
