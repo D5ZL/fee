@@ -1,5 +1,5 @@
 --[[ ===========================================================================
-	NPCPath — Auto Path (LocalScript en StarterPlayerScripts)
+	NPCPath — Auto Path + AutoDungeonStart (LocalScript en StarterPlayerScripts)
 	===========================================================================
 
 	QUE ES:
@@ -39,6 +39,10 @@
 	 - Progresion .......... al resolver todos los prompts, va al centro del
 	                          siguiente area UNA sola vez
 	 - Main Loop ........... Heartbeat que decide el objetivo y aplica la velocidad
+	 - AutoDungeonStart .... SOLO juego MAIN: camina al PadTrigger de la
+	                          DungeonEntrance, entra gradualmente hasta que
+	                          salga la GUI de la dungeon y pulsa START
+	                          (fusionado del antiguo script AutoDungeonStart)
 	 - GUI ................. panel con toggles (tecla K para mostrar/ocultar)
 	 - Keybinds / Draggable movimientos de la ventana
 
@@ -81,7 +85,362 @@ do
 	end
 end
 print("[NPCPath] Juego detectado: "
-	.. (inMainGame and "MAIN (NPCPath desactivado)" or "DUNGEON (NPCPath activo)"))
+	.. (inMainGame and "MAIN (AutoDungeonStart activo, resto desactivado)" or "DUNGEON (NPCPath activo)"))
+
+-- ==================== AutoDungeonStart (SOLO juego MAIN) ====================
+-- Fusion del antiguo script AutoDungeonStart dentro de NPCPath.
+-- Si estamos en el juego MAIN (inMainGame = true), esta seccion lleva al
+-- jugador al borde del PadTrigger de la DungeonEntrance, entra con pasos
+-- de 1 stud hasta que la GUI de la dungeon confirme que estamos dentro,
+-- y pulsa START. Vigilancia CONTINUA, incluso durante el cooldown de
+-- lanzamiento (~3s tras START). Si hay gente en el pad y tras UN MINUTO
+-- seguimos bloqueados, hace server-hop (rejoin a otro servidor con menos
+-- jugadores).
+-- En la DUNGEON esta seccion no corre (alli manda el auto path normal).
+local function runAutoDungeonStart()
+	local HttpService = game:GetService("HttpService")
+	local TeleportService = game:GetService("TeleportService")
+	local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+	local entrance = workspace:FindFirstChild("DungeonEntrance")
+	if not entrance then
+		warn("[AutoDungeonStart] Sin DungeonEntrance, seccion inactiva")
+		return
+	end
+
+	local remote = ReplicatedStorage:WaitForChild("DungeonPartyRemote", 15)
+	if not remote then
+		warn("[AutoDungeonStart] No se encontró DungeonPartyRemote")
+		return
+	end
+
+	local pad = entrance:FindFirstChild("PadTrigger") or entrance:WaitForChild("PadTrigger", 10)
+	if not pad then
+		warn("[AutoDungeonStart] No se encontró DungeonEntrance.PadTrigger")
+		return
+	end
+
+	local padCenter = pad.Position
+	local halfX = pad.Size.X / 2
+	local halfZ = pad.Size.Z / 2
+	local floorY = padCenter.Y - pad.Size.Y / 2
+
+	-- Configuración (distancias medidas desde el BORDE del PadTrigger)
+	local SCAN_RADIUS = 50
+	local PRECAUTION_DIST = 20
+	local DANGER_DIST = 10
+	local LAUNCH_WINDOW = 6 -- segundos de vigilancia tras pulsar START
+	local BLOCKED_TIMEOUT = 60 -- segundos bloqueado antes de server-hop
+	local STEP_STUDS = 1 -- acercamiento gradual al centro hasta que salga la GUI
+
+	local NONE, PRECAUTION, DANGER, CRITICAL = 0, 1, 2, 3
+	local LEVEL_NAMES = { [NONE] = "NINGUNA", [PRECAUTION] = "PRECAUCION", [DANGER] = "PELIGRO", [CRITICAL] = "CRITICO" }
+
+	local track = {}
+	local launched = false
+	local blockedSince = nil
+	local hopped = false
+
+	local function getChar()
+		local char = LocalPlayer.Character
+		if not char or not char.Parent then return nil end
+		local hrp = char:FindFirstChild("HumanoidRootPart")
+		local hum = char:FindFirstChildOfClass("Humanoid")
+		if not (hrp and hum) then return nil end
+		return char, hrp, hum
+	end
+
+	local function distToPad(pos)
+		local dx = math.abs(pos.X - padCenter.X) - halfX
+		local dz = math.abs(pos.Z - padCenter.Z) - halfZ
+		return Vector3.new(math.max(dx, 0), 0, math.max(dz, 0)).Magnitude
+	end
+
+	local function insidePad(pos)
+		return math.abs(pos.X - padCenter.X) <= halfX + 1
+			and math.abs(pos.Z - padCenter.Z) <= halfZ + 1
+			and pos.Y >= floorY - 3
+			and pos.Y <= padCenter.Y + pad.Size.Y / 2 + 6
+	end
+
+	local function scan()
+		local maxLevel = NONE
+		local occupied = false
+		for _, other in Players:GetPlayers() do
+			if other ~= LocalPlayer then
+				local char = other.Character
+				local hrp = char and char:FindFirstChild("HumanoidRootPart")
+				local t = track[other.UserId]
+				local d = hrp and distToPad(hrp.Position) or math.huge
+				if hrp and d <= SCAN_RADIUS then
+					if not t then
+						t = { prevDist = d, level = NONE }
+						track[other.UserId] = t
+					end
+				local approaching = d < t.prevDist - 0.05
+					t.prevDist = d
+				local newLevel
+				if insidePad(hrp.Position) then
+						occupied = true
+						newLevel = NONE
+					elseif d <= DANGER_DIST then
+							if approaching then
+								newLevel = (t.level >= DANGER) and CRITICAL or DANGER
+						else
+								newLevel = DANGER
+						end
+					elseif approaching and d <= PRECAUTION_DIST then
+						newLevel = PRECAUTION
+					else
+						newLevel = NONE
+					end
+				if newLevel ~= t.level then
+						print(("[AutoDungeonStart] %s -> %s (%.1f studs del pad)"):format(other.Name, LEVEL_NAMES[newLevel], d))
+						t.level = newLevel
+				end
+				if t.level > maxLevel then maxLevel = t.level end
+				elseif t then
+					track[other.UserId] = nil
+				end
+			end
+		end
+		return maxLevel, occupied
+	end
+
+	local function getGui()
+		local pg = LocalPlayer:FindFirstChild("PlayerGui")
+		return pg and pg:FindFirstChild("DungeonPartyGui")
+	end
+
+	local function guiVisible()
+		local gui = getGui()
+		return gui ~= nil and gui.Enabled
+	end
+
+	-- Server-hop: rejoin a otro servidor público con menos jugadores
+	local function serverHop()
+		if hopped then return end
+		hopped = true
+		print("[AutoDungeonStart] Bloqueado demasiado tiempo, cambiando de servidor...")
+		local placeId = game.PlaceId
+		local currentJob = game.JobId
+		local cursor = ""
+		local servers = {}
+		for page = 1, 5 do
+			local url = "https://games.roblox.com/v1/games/" .. placeId
+				.. "/servers/Public?sortOrder=Asc&limit=100"
+			if cursor ~= "" then
+				url = url .. "&cursor=" .. HttpService:UrlEncode(cursor)
+			end
+			local success, response = pcall(function()
+				return game:HttpGet(url)
+			end)
+			if not success then
+				warn("Error consultando servidores:", response)
+				break
+			end
+			local data = HttpService:JSONDecode(response)
+			for _, server in ipairs(data.data) do
+				if server.id ~= currentJob and server.playing < server.maxPlayers then
+					table.insert(servers, server)
+				end
+			end
+			cursor = data.nextPageCursor or ""
+			if cursor == "" then break end
+		end
+		if #servers == 0 then
+				warn("No se encontraron servidores disponibles")
+			hopped = false
+			return
+		end
+		table.sort(servers, function(a, b)
+			return a.playing < b.playing
+		end)
+		print("Entrando al servidor con", servers[1].playing, "jugadores")
+		TeleportService:TeleportToPlaceInstance(placeId, servers[1].id, LocalPlayer)
+	end
+
+	-- Registra el tiempo de bloqueo; si supera BLOCKED_TIMEOUT hace server-hop
+	local function updateBlocked(level, occupied)
+		if occupied or level >= DANGER then
+			if not blockedSince then
+				blockedSince = os.clock()
+			end
+			if os.clock() - blockedSince >= BLOCKED_TIMEOUT then
+				serverHop()
+			end
+		else
+			blockedSince = nil
+		end
+	end
+
+	local function retreatUntilClear()
+		while true do
+			local char, hrp, hum = getChar()
+			if not char then return end
+			local level, occupied = scan()
+			updateBlocked(level, occupied)
+			if hopped then return end
+			if level < DANGER and not (occupied and insidePad(hrp.Position)) then
+				return
+			end
+			local rel = Vector3.new(hrp.Position.X - padCenter.X, 0, hrp.Position.Z - padCenter.Z)
+			local u
+			if rel.Magnitude > 0.1 then u = rel.Unit else u = Vector3.new(1, 0, 0) end
+			local away = padCenter + u * 35
+			hum:MoveTo(Vector3.new(away.X, floorY, away.Z))
+			task.wait(0.2)
+		end
+	end
+
+	local function walkToMonitored(target, timeout)
+		local char, hrp, hum = getChar()
+		if not char then return "dead" end
+		timeout = timeout or 12
+		hum:MoveTo(target)
+		local t0 = os.clock()
+		while os.clock() - t0 < timeout do
+			char, hrp, hum = getChar()
+			if not char then return "dead" end
+			local level, occupied = scan()
+			updateBlocked(level, occupied)
+			if hopped then return "hopped" end
+			if level >= CRITICAL or (occupied and insidePad(hrp.Position)) then
+				retreatUntilClear()
+				return "abort"
+			end
+			if occupied or level >= DANGER then
+				return "hold"
+			end
+			local flat = Vector3.new(hrp.Position.X - target.X, 0, hrp.Position.Z - target.Z)
+			if flat.Magnitude <= 1 then
+				return "ok"
+			end
+			hum:MoveTo(target)
+			task.wait(0.2)
+		end
+		return "timeout"
+	end
+
+	local function guardLaunch()
+		local t0 = os.clock()
+		while os.clock() - t0 < LAUNCH_WINDOW do
+			local char, hrp, hum = getChar()
+			if not char then return false end
+			if not guiVisible() or distToPad(hrp.Position) > 25 then
+				launched = true
+				print("[AutoDungeonStart] Lanzado a la mazmorra")
+				return true
+			end
+			local level, occupied = scan()
+			updateBlocked(level, occupied)
+			if hopped then return false end
+			if level >= DANGER or occupied then
+				print("[AutoDungeonStart] Amenaza durante el lanzamiento, saliendo del pad")
+				retreatUntilClear()
+				return false
+			end
+			task.wait(0.1)
+		end
+		launched = true
+		return true
+	end
+
+	local function attempt()
+		-- Fase 0: esperar a que el pad esté libre y sin peligro
+		while true do
+			local char, hrp, hum = getChar()
+			if not char then return "dead" end
+			local level, occupied = scan()
+			updateBlocked(level, occupied)
+			if hopped then return "hopped" end
+			if level >= CRITICAL or (occupied and insidePad(hrp.Position)) then
+				retreatUntilClear()
+			elseif occupied or level >= DANGER then
+				task.wait(0.3)
+			else
+				break
+			end
+		end
+
+		local char, hrp, hum = getChar()
+		if not char then return "dead" end
+
+		-- Fase 1: borde exacto del PadTrigger
+		local rel = Vector3.new(hrp.Position.X - padCenter.X, 0, hrp.Position.Z - padCenter.Z)
+		local u = rel.Magnitude > 0.001 and rel.Unit or Vector3.new(0, 0, -1)
+		local factor = 1 / math.max(math.abs(u.X) / halfX, math.abs(u.Z) / halfZ)
+		local edge = padCenter + u * factor
+		local status = walkToMonitored(Vector3.new(edge.X, floorY, edge.Z))
+		if status ~= "ok" then return status end
+
+		char, hrp, hum = getChar()
+		if not char then return "dead" end
+
+		-- Fase 2: entrar con pasos graduales de 1 stud hasta que la GUI se active.
+		-- La GUI visible = estamos dentro del pad (join registrado).
+		local radius = 8 -- distancia al centro del PadStone; el join requiere <= 8
+		local t0 = os.clock()
+		while os.clock() - t0 < 15 do
+			if guiVisible() then break end
+			char, hrp, hum = getChar()
+			if not char then return "dead" end
+			local level, occupied = scan()
+			updateBlocked(level, occupied)
+			if hopped then return "hopped" end
+			if level >= CRITICAL or (occupied and insidePad(hrp.Position)) then
+				retreatUntilClear()
+				return "abort"
+			end
+			if occupied or level >= DANGER then
+				return "hold"
+			end
+			-- si ya llegamos al punto pero la GUI no salió: acercarse UN stud más
+			local flat = Vector3.new(hrp.Position.X - padCenter.X, 0, hrp.Position.Z - padCenter.Z)
+			local r = math.max(flat.Magnitude - STEP_STUDS, 1)
+			if r < radius then radius = r end
+			local target = padCenter - u * radius
+			local st = walkToMonitored(Vector3.new(target.X, floorY, target.Z), 4)
+			if st == "hold" or st == "abort" then return st end
+			task.wait(0.3)
+		end
+
+		if not guiVisible() then
+			print("[AutoDungeonStart] La GUI no apareció, reintentando")
+			return "retry"
+		end
+
+		-- Fase 3: START y vigilar el cooldown de lanzamiento
+		remote:FireServer("start")
+		print("[AutoDungeonStart] START enviado, vigilando lanzamiento...")
+		if guardLaunch() then
+			return "ok"
+		end
+		return "retry"
+	end
+
+	local function onCharacterAdded(character)
+		task.wait(1)
+		while not launched do
+			if hopped then break end
+			if LocalPlayer.Character ~= character or not character.Parent then break end
+			local status = attempt()
+			if status == "ok" or status == "dead" or status == "hopped" then break end
+			task.wait(0.5)
+		end
+	end
+
+	LocalPlayer.CharacterAdded:Connect(onCharacterAdded)
+	if LocalPlayer.Character then
+		onCharacterAdded(LocalPlayer.Character)
+	end
+end
+
+if inMainGame then
+	-- Corre en su propio hilo para no bloquear el resto del script
+	-- (WaitForChild del remote/pad puede tardar varios segundos)
+	task.spawn(runAutoDungeonStart)
+end
 
 -- ==================== Config ====================
 -- Constantes ajustables. La velocidad se puede cambiar en la GUI (TextBox + OK).
