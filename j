@@ -107,6 +107,7 @@ local function runAutoDungeonStart()
 		warn("[AutoDungeonStart] Sin DungeonEntrance, seccion inactiva")
 		return
 	end
+	print("[AutoDungeonStart] Seccion iniciada, DungeonEntrance encontrada")
 
 	local remote = ReplicatedStorage:WaitForChild("DungeonPartyRemote", 15)
 	if not remote then
@@ -119,6 +120,7 @@ local function runAutoDungeonStart()
 		warn("[AutoDungeonStart] No se encontró DungeonEntrance.PadTrigger")
 		return
 	end
+	print("[AutoDungeonStart] PadTrigger encontrado @ " .. tostring(pad.Position))
 
 	local padCenter = pad.Position
 	local halfX = pad.Size.X / 2
@@ -367,11 +369,13 @@ local function runAutoDungeonStart()
 		if not char then return "dead" end
 
 		-- Fase 1: borde exacto del PadTrigger
+		print("[AutoDungeonStart] Fase 1: yendo al borde del pad")
 		local rel = Vector3.new(hrp.Position.X - padCenter.X, 0, hrp.Position.Z - padCenter.Z)
 		local u = rel.Magnitude > 0.001 and rel.Unit or Vector3.new(0, 0, -1)
 		local factor = 1 / math.max(math.abs(u.X) / halfX, math.abs(u.Z) / halfZ)
 		local edge = padCenter + u * factor
 		local status = walkToMonitored(Vector3.new(edge.X, floorY, edge.Z))
+		print("[AutoDungeonStart] walkToMonitored (fase 1) -> " .. tostring(status))
 		if status ~= "ok" then return status end
 
 		char, hrp, hum = getChar()
@@ -420,11 +424,14 @@ local function runAutoDungeonStart()
 	end
 
 	local function onCharacterAdded(character)
+		print("[AutoDungeonStart] Personaje detectado, esperando 1s...")
 		task.wait(1)
 		while not launched do
 			if hopped then break end
 			if LocalPlayer.Character ~= character or not character.Parent then break end
+			print("[AutoDungeonStart] Iniciando attempt()")
 			local status = attempt()
+			print("[AutoDungeonStart] attempt() termino con estado: " .. tostring(status))
 			if status == "ok" or status == "dead" or status == "hopped" then break end
 			task.wait(0.5)
 		end
