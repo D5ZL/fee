@@ -911,9 +911,11 @@ end
 --  3. waiting -> mantenerse sobre el amigo esperando la aceptacion;
 --     si pasan CARRY_WAIT_TIMEOUT (10s) sin aceptar, volver a "moving"
 --     y reintentar (respetando CARRY_RETRY_DELAY entre envios)
---  4. Si el amigo acepta (queda sentado / Seat con Occupant) -> PAUSA:
---     el auto path se congela mientras dura el carry
---  5. Si el amigo muere o suelta el carry -> reactivar el ciclo (moving)
+--  4. Si el amigo acepta (carry exitoso) -> el sistema de carry SE APARTA:
+--     el flujo del auto path continua EXACTAMENTE igual que si el sistema
+--     de carry no existiera (pickups, prompts, Nest, NPCs, freeze...)
+--     mientras cargas al amigo. El sistema solo interviene de nuevo si el
+--     amigo pierde el modo carry (lo suelta / muere), para re-asegurarlo
 --
 -- ESTADO (carryState):
 --  phase         -> "idle" | "moving" | "waiting" (idle se comporta como
@@ -955,32 +957,32 @@ local function isFriendAlive(player)
 	return hum ~= nil and hum.Health > 0
 end
 
--- Carry activo: el amigo esta siendo cargado. Se detecta de dos formas
--- (los sistemas de carry parentan el Seat al carrier o al carried):
---  a) Humanoid.Sit = true con SeatPart asignado en el personaje del amigo
---  b) un Seat en el personaje del jugador local cuyo Occupant es el amigo
+-- Carry activo. NOTA: la deteccion usa la MISMA semantica que el propio
+-- juego (ver CarryRestriction.CheckIfCanCarry):
+--  a) el CARRIER tiene un hijo llamado "Seat" (instancia de cualquier
+--     clase, no necesariamente de clase Seat) en su personaje
+--  b) el CARRIED tiene Humanoid.Sit = true
+-- Por eso: estoy cargando al amigo si mi personaje tiene el hijo "Seat"
+-- Y el humanoide del amigo esta sentado. No se usa IsA("Seat")/Occupant
+-- porque el juego no crea instancias de clase Seat.
 local function isFriendBeingCarried(player)
 	local char = player and player.Character
 	if not char then return false end
 
 	local hum = char:FindFirstChildOfClass("Humanoid")
-	if hum and hum.Sit and hum.SeatPart then
+	if not hum then return false end
+
+	-- Estoy cargando a alguien: mi personaje tiene el hijo "Seat" que el
+	-- juego crea al iniciar el carry, y el amigo quedo sentado (Sit = true)
+	local myChar = LocalPlayer.Character
+	if myChar and myChar:FindFirstChild("Seat") and hum.Sit then
 		return true
 	end
 
-	for _, desc in ipairs(char:GetDescendants()) do
-		if desc:IsA("Seat") and desc.Occupant then
-			return true
-		end
-	end
-
-	local myChar = LocalPlayer.Character
-	if myChar and hum then
-		for _, desc in ipairs(myChar:GetDescendants()) do
-			if desc:IsA("Seat") and desc.Occupant and desc.Occupant.Parent == char then
-				return true
-			end
-		end
+	-- Respaldo: el amigo esta sentado con SeatPart asignado (carry de otro
+	-- jugador o seat normal del mapa) — en ese caso no podemos cargarlo
+	if hum.Sit and hum.SeatPart then
+		return true
 	end
 
 	return false
@@ -1040,27 +1042,21 @@ RunService.Heartbeat:Connect(function()
 	end
 
 	-- ==================== Auto Carry ====================
-	-- Prioridad sobre pickups, prompts y NPCs. Mientras el autocarry este
-	-- activo con un amigo valido, este bloque toma el control del frame.
+	-- Prioridad sobre pickups, prompts y NPCs SOLO mientras el amigo NO
+	-- esta siendo cargado (fases moving/waiting). Una vez el carry es
+	-- exitoso, este bloque cede el control: el flujo continua EXACTAMENTE
+	-- como si el sistema de carry no existiera (el auto path normal
+	-- sigue corriendo mientras cargas al amigo). Lo mismo si el amigo
+	-- muere: no se congela nada, solo se reintenta cuando respawnee.
 	if autoCarryEnabled and carryFriend then
 		if carryFriend.Parent == nil then
 			-- El amigo se fue del juego: soltar seleccion y resetear
 			carryFriend = nil
 			carryState.phase = "idle"
-		elseif not isFriendAlive(carryFriend) then
-			-- Amigo muerto: pausa (congelado) y volver a fase moving para
-			-- reintentar cuando respawnee
-			carryState.phase = "moving"
-			freezeInPlace(hrp)
-			return
-		elseif isFriendBeingCarried(carryFriend) then
-			-- Ya lo estamos cargando: PAUSA total del auto path mientras
-			-- dure el carry (al soltarlo o morir el amigo, el ciclo se
-			-- reactiva solo en el siguiente frame)
-			carryState.phase = "idle"
-			freezeInPlace(hrp)
-			return
-		else
+		elseif isFriendAlive(carryFriend) and not isFriendBeingCarried(carryFriend) then
+			-- Amigo vivo y NO cargado: ciclo de carry activo. Si esta muerto
+			-- o ya lo cargamos, este bloque NO toma el control y el frame
+			-- cae a los bloques de menor prioridad (flujo normal).
 			local friendRoot = getFriendRoot(carryFriend)
 			if friendRoot then
 				local goal = friendRoot.Position + Vector3.new(0, CONFIG.CARRY_HEIGHT, 0)
@@ -1571,14 +1567,13 @@ local function updateStatus()
 	elseif dodgeState.attacker and currentTarget then
 		status.Text = "Esquivando hacia: " .. currentTarget.Name
 		status.TextColor3 = Color3.fromRGB(80, 200, 200)
-	elseif autoCarryEnabled and carryFriend then
-		if carryFriend.Parent == nil or not isFriendAlive(carryFriend) then
-			status.Text = "Carry: amigo muerto/fuera, esperando"
-			status.TextColor3 = Color3.fromRGB(200, 160, 80)
-		elseif isFriendBeingCarried(carryFriend) then
-			status.Text = "Carry: cargando a " .. carryFriend.Name
-			status.TextColor3 = Color3.fromRGB(75, 195, 115)
-		elseif carryState.phase == "waiting" then
+	elseif autoCarryEnabled and carryFriend
+		and isFriendAlive(carryFriend) and not isFriendBeingCarried(carryFriend) then
+		-- Solo mostrar estado de carry cuando el ciclo esta activo
+		-- (moving/waiting). Mientras cargamos al amigo (o esta muerto),
+		-- el status muestra la actividad normal del auto path (mismo
+		-- flujo que si el carry no existiera).
+		if carryState.phase == "waiting" then
 			status.Text = "Carry: esperando a " .. carryFriend.Name
 			status.TextColor3 = Color3.fromRGB(80, 200, 200)
 		else
