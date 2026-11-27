@@ -900,18 +900,18 @@ local function getAreaMovePoint(area)
 	return nil
 end
 
--- Nest activo: cualquier model dentro del NestSpot (del minimapa del jugador
--- primero, luego cualquier otro) que tenga un Humanoid vivo. El model puede
--- llamarse distinto a "Nest", asi que se busca el Humanoid directamente.
--- NOTA: FindFirstChildOfClass(..., true) busca en TODOS los descendientes
--- del NestSpot, no solo en sus hijos directos.
+-- Nest activo: durante el juego se añade un Model (con cualquier nombre)
+-- dentro de NestSpot que contiene un Humanoid. Se buscan los Models
+-- hijos directos de NestSpot y se comprueba si alguno tiene un Humanoid
+-- vivo en cualquier nivel de su jerarquia.
 local function getActiveNestFromSpot(nestSpot)
 	if not nestSpot then return nil end
-	local hum = nestSpot:FindFirstChildOfClass("Humanoid", true)
-	if hum then
-		local model = hum.Parent
-		if model and hum.Health > 0 and getNPCRoot(model) then
-			return model
+	for _, child in ipairs(nestSpot:GetChildren()) do
+		if child:IsA("Model") then
+			local hum = child:FindFirstChildOfClass("Humanoid", true)
+			if hum and hum.Health > 0 and getNPCRoot(child) then
+				return child
+			end
 		end
 	end
 	return nil
