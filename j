@@ -1420,6 +1420,10 @@ end
 --     de TOYREX_RESET_COOLDOWN (6) segundos para evitar el anti-cheat.
 --     Tras el cooldown se vuelve a monitorizar (puede haber mas ToyRex).
 -- NOTA: solo corre en la dungeon (en el main no hay ToyRex).
+-- Toggle de la GUI: controla el reset automatico al morir el ToyRex
+-- (activado por defecto; se puede desactivar desde el panel "Auto Reset")
+local autoResetEnabled = true
+
 local toyrexState = {
 	target = nil,     -- Model del ToyRex detectado (nil = no detectado aun)
 	lastScan = 0,     -- timestamp del ultimo escaneo
@@ -1444,6 +1448,13 @@ task.spawn(function()
 
 	while true do
 		local now = os.clock()
+
+		-- Si el toggle esta apagado, no escanear ni monitorizar
+		if not autoResetEnabled then
+			toyrexState.target = nil
+			task.wait(0.5)
+			continue
+		end
 
 		if not toyrexState.target then
 			-- Escaneo periodico (mismo patron que prompts y Nest)
@@ -2291,7 +2302,7 @@ screenGui.Parent = LocalPlayer:WaitForChild("PlayerGui")
 
 local panel = Instance.new("Frame")
 panel.Name = "Panel"
-panel.Size = UDim2.new(0, 220, 0, 368)
+panel.Size = UDim2.new(0, 220, 0, 402)
 panel.Position = UDim2.new(0.02, 0, 0.15, 0)
 panel.BackgroundColor3 = Color3.fromRGB(28, 28, 34)
 panel.BorderSizePixel = 0
@@ -2799,11 +2810,69 @@ atkBtn.MouseButton1Click:Connect(function()
 	end
 end)
 
+-- Auto Reset toggle (reset al morir el ToyRex)
+local resetRow = Instance.new("Frame")
+resetRow.Name = "ResetRow"
+resetRow.Size = UDim2.new(1, -20, 0, 28)
+resetRow.Position = UDim2.new(0, 10, 0, 238)
+resetRow.BackgroundTransparency = 1
+resetRow.Parent = content
+
+local resetLabel = Instance.new("TextLabel")
+resetLabel.Size = UDim2.new(0.7, 0, 1, 0)
+resetLabel.BackgroundTransparency = 1
+resetLabel.Text = "Auto Reset"
+resetLabel.TextColor3 = Color3.fromRGB(220, 220, 225)
+resetLabel.Font = Enum.Font.Gotham
+resetLabel.TextSize = 13
+resetLabel.TextXAlignment = Enum.TextXAlignment.Left
+resetLabel.Parent = resetRow
+
+local resetBtn = Instance.new("TextButton")
+resetBtn.Name = "Toggle"
+resetBtn.Size = UDim2.new(0.24, 0, 0.7, 0)
+resetBtn.Position = UDim2.new(0.74, 0, 0.15, 0)
+resetBtn.BackgroundColor3 = Color3.fromRGB(55, 55, 62)
+resetBtn.Text = ""
+resetBtn.AutoButtonColor = false
+resetBtn.Parent = resetRow
+
+local resetCorner = Instance.new("UICorner")
+resetCorner.CornerRadius = UDim.new(1, 0)
+resetCorner.Parent = resetBtn
+
+local resetKnob = Instance.new("Frame")
+resetKnob.Size = UDim2.new(0.4, 0, 0.8, 0)
+resetKnob.Position = UDim2.new(0.05, 0, 0.1, 0)
+resetKnob.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+resetKnob.BorderSizePixel = 0
+resetKnob.Parent = resetBtn
+
+local resetKnobCorner = Instance.new("UICorner")
+resetKnobCorner.CornerRadius = UDim.new(1, 0)
+resetKnobCorner.Parent = resetKnob
+
+local function setResetVisual(on)
+	resetBtn.BackgroundColor3 = on
+		and Color3.fromRGB(75, 195, 115)
+		or Color3.fromRGB(55, 55, 62)
+	resetKnob.Position = on
+		and UDim2.new(0.55, 0, 0.1, 0)
+		or UDim2.new(0.05, 0, 0.1, 0)
+end
+
+setResetVisual(autoResetEnabled)
+
+resetBtn.MouseButton1Click:Connect(function()
+	autoResetEnabled = not autoResetEnabled
+	setResetVisual(autoResetEnabled)
+end)
+
 -- Auto Carry toggle + lista de amigos (ScrollingFrame)
 local carryRow = Instance.new("Frame")
 carryRow.Name = "CarryRow"
 carryRow.Size = UDim2.new(1, -20, 0, 28)
-carryRow.Position = UDim2.new(0, 10, 0, 238)
+carryRow.Position = UDim2.new(0, 10, 0, 272)
 carryRow.BackgroundTransparency = 1
 carryRow.Parent = content
 
@@ -2865,7 +2934,7 @@ end)
 local carryList = Instance.new("ScrollingFrame")
 carryList.Name = "CarryList"
 carryList.Size = UDim2.new(1, -20, 0, 92)
-carryList.Position = UDim2.new(0, 10, 0, 268)
+carryList.Position = UDim2.new(0, 10, 0, 302)
 carryList.BackgroundColor3 = Color3.fromRGB(34, 34, 40)
 carryList.BorderSizePixel = 0
 carryList.ScrollBarThickness = 4
