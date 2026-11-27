@@ -102,6 +102,11 @@ local CONFIG = {
 	CARRY_WAIT_TIMEOUT = 10,   -- segundos esperando aceptacion antes de
 	                              -- reintentar la solicitud de carry
 	CARRY_RETRY_DELAY = 3,      -- segundos minimos entre envios de request
+	-- Rejoin (al morir el ToyRex)
+	TOYREX_NAME = "ToyRex",       -- nombre del NPC que dispara el rejoin
+	TOYREX_SCAN_INTERVAL = 4,     -- cada cuantos segundos se busca el ToyRex
+	TOYREX_REJOIN_DELAY = 5,      -- segundos tras la muerte del ToyRex antes
+	                              -- de hacer rejoin al mismo servidor
 	-- Limpieza de builds (Area1Build/2/3 de cada minimapa)
 	BUILD_DELETE_INTERVAL = 0.5, -- segundos entre eliminaciones de carpetas
 	                              -- de build (una por tick: nunca de golpe,
@@ -1012,6 +1017,81 @@ local function updateNest(hrpPos, now)
 	end
 	return nestState.activeNest
 end
+
+-- ==================== Rejoin al matar ToyRex ====================
+-- FUNCIONA IGUAL QUE EL NEST (patron de escaneo periodico):
+--  1. Cada TOYREX_SCAN_INTERVAL (4) segundos se busca en el workspace un
+--     Model llamado "ToyRex" que tenga un Humanoid con vida > 0.
+--  2. Una vez detectado, se monitoriza su vida en cada tick.
+--  3. Cuando su vida llega a 0, se espera TOYREX_REJOIN_DELAY (5) segundos
+--     y se hace REJOIN al mismo servidor (TeleportToPlaceInstance con
+--     PlaceId + JobId del servidor actual).
+-- NOTA: en Studio el servidor local no tiene JobId (cadena vacia), asi que
+-- el rejoin se omite en playtest local para no romper la sesion.
+local TeleportService = game:GetService("TeleportService")
+
+local toyrexState = {
+	target = nil,      -- Model del ToyRex detectado (nil = no detectado aun)
+	lastScan = 0,      -- timestamp del ultimo escaneo
+	rejoining = false, -- true cuando el rejoin ya fue lanzado
+}
+
+-- Busca en todo el workspace un Model con el nombre del ToyRex que
+-- tenga un Humanoid (a cualquier profundidad) con vida > 0.
+local function findToyRex()
+	for _, desc in ipairs(workspace:GetDescendants()) do
+		if desc:IsA("Model") and desc.Name == CONFIG.TOYREX_NAME then
+			local hum = desc:FindFirstChildOfClass("Humanoid", true)
+			if hum and hum.Health > 0 then
+				return desc
+			end
+		end
+	end
+	return nil
+end
+
+task.spawn(function()
+	while true do
+		if toyrexState.rejoining then
+			return -- el rejoin ya fue lanzado: terminar el loop
+		end
+
+		local now = os.clock()
+
+		if not toyrexState.target then
+			-- Escaneo periodico (mismo patron que prompts y Nest)
+			if now - toyrexState.lastScan >= CONFIG.TOYREX_SCAN_INTERVAL then
+				toyrexState.lastScan = now
+				local model = findToyRex()
+				if model then
+					toyrexState.target = model
+					print("[NPCPath] ToyRex detectado, monitorizando su vida...")
+				end
+			end
+		else
+			-- Monitorizar la vida del ToyRex hasta que llegue a 0
+			local hum = toyrexState.target:FindFirstChildOfClass("Humanoid", true)
+			local dead = (not hum) or hum.Health <= 0 or toyrexState.target.Parent == nil
+			if dead then
+				print("[NPCPath] ToyRex murio, rejoin en " .. CONFIG.TOYREX_REJOIN_DELAY .. "s")
+				task.wait(CONFIG.TOYREX_REJOIN_DELAY)
+
+				toyrexState.rejoining = true
+				-- REJOIN: volver al MISMO servidor (PlaceId + JobId)
+				if game.JobId ~= "" then
+					TeleportService:TeleportToPlaceInstance(
+						game.PlaceId, game.JobId, LocalPlayer
+					)
+				else
+					warn("[NPCPath] Rejoin omitido: servidor de Studio sin JobId")
+				end
+				return
+			end
+		end
+
+		task.wait(0.1)
+	end
+end)
 
 -- ==================== Progresion de Areas ====================
 -- COMO FUNCIONA EL EVENTO DEL DUNGEON (supuesto del script):
