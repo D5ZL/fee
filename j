@@ -94,6 +94,10 @@ local CONFIG = {
 	CARRY_WAIT_TIMEOUT = 10,   -- segundos esperando aceptacion antes de
 	                              -- reintentar la solicitud de carry
 	CARRY_RETRY_DELAY = 3,      -- segundos minimos entre envios de request
+	-- Limpieza de builds (Area1Build/2/3 de cada minimapa)
+	BUILD_DELETE_INTERVAL = 0.5, -- segundos entre eliminaciones de carpetas
+	                              -- de build (una por tick: nunca de golpe,
+	                              -- para evitar picos de lag al destruir)
 }
 
 -- Toggles de estado del sistema (se controlan desde la GUI):
@@ -1000,6 +1004,94 @@ local function sendCarryRequest(player)
 	carryState.lastRequestAt = os.clock()
 	return true
 end
+
+-- ==================== Limpieza de builds (Area1Build/2/3 + ToyRoom) ====================
+-- OBJETIVO: eliminar en el CLIENTE:
+--  - las carpetas Area1Build/Area2Build/Area3Build de cada minimapa de
+--    DungeonMap (City, Neon, Rainbow, Ice, Volcano, Electro, Mecha...)
+--  - los 9 Models de decorado dentro de DungeonMap.ToyRoom (Window,
+--    ToyBox, Rug, FloorBooks, Door, Desk, Bookshelf, Blocks, Bed)
+-- Son decorado pesado que el auto path no necesita ver.
+--
+-- ANTI-LAG: se borra UNA instancia por intervalo (BUILD_DELETE_INTERVAL),
+-- nunca todas de golpe, para repartir el coste de eliminacion en el
+-- tiempo (21 carpetas de build + 9 models de ToyRoom = 30 borrados,
+-- ~15s con el intervalo por defecto). El escaneo se repite cada tick,
+-- asi tambien captura instancias que replican tarde al cliente
+-- (minimapas/ToyRoom que aparecen durante la partida) sin necesitar
+-- conexiones DescendantAdded.
+-- NOTA: al ser un LocalScript la eliminacion es SOLO local (el servidor
+-- y otros jugadores siguen viendo los builds); su proposito es aliviar
+-- el renderizado/memoria del propio cliente.
+-- NOTA: no se elimina el Model ToyRoom completo de golpe: solo sus 9
+-- Models hijos, respetando el ritmo de un borrado por intervalo.
+local BUILD_FOLDER_NAMES = {"Area1Build", "Area2Build", "Area3Build"}
+
+-- Siguiente objetivo de limpieza: primero las carpetas de build, luego
+-- los Models hijos de ToyRoom, luego los Models 'Building' de
+-- Divider_Gate1/2 de City, y por ultimo los Parts 'DividerBlock' de los
+-- Divider_Gate de los demas minimapas. Devuelve nil cuando ya no queda nada.
+local function findNextCleanupTarget()
+	local dm = workspace:FindFirstChild("DungeonMap")
+	if not dm then return nil end
+
+	-- 1. Carpetas de build de cualquier minimapa
+	for _, map in ipairs(dm:GetChildren()) do
+		if map:IsA("Folder") then
+			for _, name in ipairs(BUILD_FOLDER_NAMES) do
+				local f = map:FindFirstChild(name)
+				if f then return f end
+			end
+		end
+	end
+
+		-- 2. Models de decorado dentro de ToyRoom (uno por uno)
+	local toyRoom = dm:FindFirstChild("ToyRoom")
+	if toyRoom then
+		for _, child in ipairs(toyRoom:GetChildren()) do
+			if child:IsA("Model") then return child end
+			end
+	end
+
+	-- 3. Models 'Building' dentro de Divider_Gate1/2 de City (uno por uno)
+	local city = dm:FindFirstChild("City")
+	if city then
+		for _, gateName in ipairs({"Divider_Gate1", "Divider_Gate2"}) do
+			local gate = city:FindFirstChild(gateName)
+			if gate then
+				for _, child in ipairs(gate:GetChildren()) do
+					if child:IsA("Model") and child.Name == "Building" then return child end
+				end
+			end
+		end
+	end
+
+	-- 4. Parts 'DividerBlock' dentro de Divider_Gate de los demas minimapas (uno por uno)
+	for _, map in ipairs(dm:GetChildren()) do
+		if map:IsA("Folder") and map.Name ~= "City" then
+			for _, gate in ipairs(map:GetChildren()) do
+				if gate.Name == "Divider_Gate" then
+				for _, child in ipairs(gate:GetChildren()) do
+					if child:IsA("BasePart") and child.Name == "DividerBlock" then return child end
+					end
+				end
+				end
+			end
+	end
+
+	return nil
+end
+
+task.spawn(function()
+	while true do
+		task.wait(CONFIG.BUILD_DELETE_INTERVAL)
+		local target = findNextCleanupTarget()
+		if target then
+			print("[NPCPath] Eliminando decorado local: " .. target:GetFullName())
+			target.Parent = nil
+		end
+	end
+end)
 
 -- ==================== Main Loop ====================
 -- Corre en cada Heartbeat mientras enabled == true. El orden de los bloques
