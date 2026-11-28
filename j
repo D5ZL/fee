@@ -97,6 +97,10 @@ print("[NPCPath] Juego detectado: "
 -- seguimos bloqueados, hace server-hop (rejoin a otro servidor con menos
 -- jugadores).
 -- En la DUNGEON esta seccion no corre (alli manda el auto path normal).
+-- Toggle de la GUI (Auto Pad): controla el sistema AutoDungeonStart.
+-- Solo tiene efecto en el juego MAIN; en la dungeon la seccion no corre.
+local autoPadEnabled = true
+
 local function runAutoDungeonStart()
 	local HttpService = game:GetService("HttpService")
 	local TeleportService = game:GetService("TeleportService")
@@ -179,28 +183,28 @@ local function runAutoDungeonStart()
 						t = { prevDist = d, level = NONE }
 						track[other.UserId] = t
 					end
-				local approaching = d < t.prevDist - 0.05
+					local approaching = d < t.prevDist - 0.05
 					t.prevDist = d
-				local newLevel
-				if insidePad(hrp.Position) then
+					local newLevel
+					if insidePad(hrp.Position) then
 						occupied = true
 						newLevel = NONE
 					elseif d <= DANGER_DIST then
-							if approaching then
-								newLevel = (t.level >= DANGER) and CRITICAL or DANGER
+						if approaching then
+							newLevel = (t.level >= DANGER) and CRITICAL or DANGER
 						else
-								newLevel = DANGER
+							newLevel = DANGER
 						end
 					elseif approaching and d <= PRECAUTION_DIST then
 						newLevel = PRECAUTION
 					else
 						newLevel = NONE
 					end
-				if newLevel ~= t.level then
+					if newLevel ~= t.level then
 						print(("[AutoDungeonStart] %s -> %s (%.1f studs del pad)"):format(other.Name, LEVEL_NAMES[newLevel], d))
 						t.level = newLevel
-				end
-				if t.level > maxLevel then maxLevel = t.level end
+					end
+					if t.level > maxLevel then maxLevel = t.level end
 				elseif t then
 					track[other.UserId] = nil
 				end
@@ -251,7 +255,7 @@ local function runAutoDungeonStart()
 			if cursor == "" then break end
 		end
 		if #servers == 0 then
-				warn("No se encontraron servidores disponibles")
+			warn("No se encontraron servidores disponibles")
 			hopped = false
 			return
 		end
@@ -351,6 +355,7 @@ local function runAutoDungeonStart()
 	local function attempt()
 		-- Fase 0: esperar a que el pad esté libre y sin peligro
 		while true do
+			if not autoPadEnabled then return "disabled" end
 			local char, hrp, hum = getChar()
 			if not char then return "dead" end
 			local level, occupied = scan()
@@ -386,6 +391,7 @@ local function runAutoDungeonStart()
 		local radius = 8 -- distancia al centro del PadStone; el join requiere <= 8
 		local t0 = os.clock()
 		while os.clock() - t0 < 15 do
+			if not autoPadEnabled then return "disabled" end
 			if guiVisible() then break end
 			char, hrp, hum = getChar()
 			if not char then return "dead" end
@@ -429,6 +435,11 @@ local function runAutoDungeonStart()
 		while not launched do
 			if hopped then break end
 			if LocalPlayer.Character ~= character or not character.Parent then break end
+			-- Si el toggle Auto Pad se apago, pausar hasta que se reactive
+			if not autoPadEnabled then
+				task.wait(0.5)
+				continue
+			end
 			print("[AutoDungeonStart] Iniciando attempt()")
 			local status = attempt()
 			print("[AutoDungeonStart] attempt() termino con estado: " .. tostring(status))
@@ -454,53 +465,53 @@ end
 -- NOTA: todas las distancias estan en studs.
 local CONFIG = {
 	SPEED = 200,                 -- velocidad de desplazamiento (studs/seg). Se aplica
-	                              -- como magnitud del Vector3 del BodyVelocity
+	-- como magnitud del Vector3 del BodyVelocity
 	ARRIVE_DISTANCE = 5,         -- distancia al objetivo a la que se considera
-	                              -- "llegado" y se detiene (velocity = 0)
+	-- "llegado" y se detiene (velocity = 0)
 	SCAN_INTERVAL = 0.2,         -- cada cuantos segundos se revalida el objetivo NPC
 	LOW_HEALTH_THRESHOLD = 0.2, -- fraccion de vida (0-1) bajo la cual un NPC se
-	                              -- prioriza para rematarlo antes que otros
+	-- prioriza para rematarlo antes que otros
 	PROMPT_SCAN_INTERVAL = 4,    -- cada cuantos segundos se re-escanean los prompts
-	                              -- del workspace (escaneo completo de descendientes)
+	-- del workspace (escaneo completo de descendientes)
 	PROMPT_ARRIVE_DISTANCE = 6,  -- distancia maxima a la que se intenta activar un
-	                              -- prompt (se compara tambien con su
-	                              -- MaxActivationDistance y se usa el menor)
+	-- prompt (se compara tambien con su
+	-- MaxActivationDistance y se usa el menor)
 	-- Nest (escaneo periodico, mismo patron que los prompts)
 	NEST_SCAN_INTERVAL = 4,     -- cada cuantos segundos se escanea el NestSpot
-	                              -- buscando un Model con HumanoidRootPart
+	-- buscando un Model con HumanoidRootPart
 	NEST_VERTICAL_OFFSET = 10,  -- studs en Y por encima del Nest a los que
-	                              -- se coloca el jugador
+	-- se coloca el jugador
 	-- Dodge (latigazo de cola RexWhip2Animation de los NPCs)
 	DODGE_ANIMATION_ID = "rbxassetid://135217978919993", -- animacion que dispara el dodge
 	DODGE_ANIMATION_NAME = "RexWhip2Animation",         -- verificacion secundaria por nombre
 	DANGER_RADIUS = 30,          -- studs: radio de peligro alrededor del NPC atacante.
-	                              -- El atacante solo se esquiva si esta a MENOS de
-	                              -- esta distancia del jugador, y el NPC seguro al
-	                              -- que retargetear debe estar a MAS de esta
-	                              -- distancia del atacante
+	-- El atacante solo se esquiva si esta a MENOS de
+	-- esta distancia del jugador, y el NPC seguro al
+	-- que retargetear debe estar a MAS de esta
+	-- distancia del atacante
 	DODGE_HEIGHT = 20,           -- studs por encima del atacante cuando no hay
-	                              -- ningun NPC seguro (solo queda el atacante)
+	-- ningun NPC seguro (solo queda el atacante)
 	DODGE_DURATION = 1,          -- segundos de suspension sobre el atacante y
-	                              -- duracion de la ventana de peligro del retarget
+	-- duracion de la ventana de peligro del retarget
 	DODGE_COOLDOWN = 1,          -- segundos minimos entre dodges
 	DODGE_POLL_INTERVAL = 0.2,  -- sondeo de respaldo de animaciones en curso
 	-- Auto Carry (solicitar carry al amigo seleccionado en la UI)
 	CARRY_HEIGHT = 30,          -- studs por encima del amigo donde se coloca
-	                              -- el jugador antes de pedir el carry
+	-- el jugador antes de pedir el carry
 	CARRY_WAIT_TIMEOUT = 10,   -- segundos esperando aceptacion antes de
-	                              -- reintentar la solicitud de carry
+	-- reintentar la solicitud de carry
 	CARRY_RETRY_DELAY = 3,      -- segundos minimos entre envios de request
-	-- Reset Character (al morir el ToyRex)
-	TOYREX_NAME = "ToyRex",       -- nombre del NPC que dispara el reset
-	TOYREX_SCAN_INTERVAL = 4,     -- cada cuantos segundos se busca el ToyRex
-	TOYREX_RESET_DELAY = 5,       -- segundos tras la muerte del ToyRex antes
-	                              -- de hacer reset del personaje (BreakJoints)
+	-- Reset Character (al morir el SheriffRex)
+	TOYREX_NAME = "SheriffRex",     -- nombre del NPC que dispara el reset
+	TOYREX_SCAN_INTERVAL = 4,     -- cada cuantos segundos se busca el SheriffRex
+	TOYREX_RESET_DELAY = 5,       -- segundos tras la muerte del SheriffRex antes
+	-- de hacer reset del personaje (BreakJoints)
 	TOYREX_RESET_COOLDOWN = 6,   -- segundos de cooldown tras el reset
-	                              -- para evitar el anti-cheat
+	-- para evitar el anti-cheat
 	-- Limpieza de builds (Area1Build/2/3 de cada minimapa)
 	BUILD_DELETE_INTERVAL = 0.5, -- segundos entre eliminaciones de carpetas
-	                              -- de build (una por tick: nunca de golpe,
-	                              -- para evitar picos de lag al destruir)
+	-- de build (una por tick: nunca de golpe,
+	-- para evitar picos de lag al destruir)
 }
 
 -- Toggles de estado del sistema (se controlan desde la GUI):
@@ -527,6 +538,8 @@ local autoAttackEnabled = not inMainGame
 -- collisionEnabled = true  -> colision desactivada (atraviesa todo)
 -- collisionEnabled = false -> colision normal del juego
 -- (el nombre es contra-intuitivo: true significa "aplicar no-colision")
+-- FIJO POR MAPA (ya no hay toggle en la GUI): en el MAIN el jugador tiene
+-- colision normal; en la DUNGEON no tiene colision (atraviesa todo).
 local collisionEnabled = not inMainGame
 
 local function applyNoCollision(char)
@@ -959,7 +972,7 @@ local function findSafeNPC(hrpPos, attackerRoot)
 					best = npc
 				end
 			end
-			end
+		end
 	end
 
 	return best
@@ -1098,7 +1111,7 @@ local function setupDodgeWatchers()
 			if child.Name == "NPC" then
 				for _, npc in ipairs(child:GetChildren()) do
 					watchNPCAnimator(npc)
-			end
+				end
 				child.ChildAdded:Connect(watchNPCAnimator)
 			end
 		end)
@@ -1118,15 +1131,15 @@ task.spawn(function()
 				for _, npc in ipairs(folder:GetChildren()) do
 					local humanoid = npc:FindFirstChildOfClass("Humanoid")
 					local animator = humanoid
-					and humanoid:FindFirstChildOfClass("Animator")
-				if animator then
-					for _, track in ipairs(animator:GetPlayingAnimationTracks()) do
-						if isDodgeAnimation(track) then
-						onWhipAnimation(npc)
-						break
+						and humanoid:FindFirstChildOfClass("Animator")
+					if animator then
+						for _, track in ipairs(animator:GetPlayingAnimationTracks()) do
+							if isDodgeAnimation(track) then
+								onWhipAnimation(npc)
+								break
+							end
+						end
 					end
-					end
-				end
 				end
 			end
 		end
@@ -1279,7 +1292,7 @@ local function getCurrentArea(hrpPos)
 					end
 				end
 			end
-			end
+		end
 	end
 	return nil
 end
@@ -1410,26 +1423,26 @@ local function updateNest(hrpPos, now)
 	return nestState.activeNest
 end
 
--- ==================== Reset Character al matar ToyRex ====================
+-- ==================== Reset Character al matar SheriffRex ====================
 -- FUNCIONA IGUAL QUE EL NEST (patron de escaneo periodico):
 --  1. Cada TOYREX_SCAN_INTERVAL (4) segundos se busca en el workspace un
---     Model llamado "ToyRex" que tenga un Humanoid con vida > 0.
+--     Model llamado "SheriffRex" que tenga un Humanoid con vida > 0.
 --  2. Una vez detectado, se monitoriza su vida en cada tick.
 --  3. Cuando su vida llega a 0, se espera TOYREX_RESET_DELAY (5) segundos
 --     y se ejecuta el RESET CHARACTER (BreakJoints), seguido de un cooldown
 --     de TOYREX_RESET_COOLDOWN (6) segundos para evitar el anti-cheat.
---     Tras el cooldown se vuelve a monitorizar (puede haber mas ToyRex).
--- NOTA: solo corre en la dungeon (en el main no hay ToyRex).
--- Toggle de la GUI: controla el reset automatico al morir el ToyRex
+--     Tras el cooldown se vuelve a monitorizar (puede haber mas SheriffRex).
+-- NOTA: solo corre en la dungeon (en el main no hay SheriffRex).
+-- Toggle de la GUI: controla el reset automatico al morir el SheriffRex
 -- (activado por defecto; se puede desactivar desde el panel "Auto Reset")
 local autoResetEnabled = true
 
 local toyrexState = {
-	target = nil,     -- Model del ToyRex detectado (nil = no detectado aun)
+	target = nil,     -- Model del SheriffRex detectado (nil = no detectado aun)
 	lastScan = 0,     -- timestamp del ultimo escaneo
 }
 
--- Busca en todo el workspace un Model con el nombre del ToyRex que
+-- Busca en todo el workspace un Model con el nombre del SheriffRex que
 -- tenga un Humanoid (a cualquier profundidad) con vida > 0.
 local function findToyRex()
 	for _, desc in ipairs(workspace:GetDescendants()) do
@@ -1444,7 +1457,7 @@ local function findToyRex()
 end
 
 task.spawn(function()
-	if inMainGame then return end -- el ToyRex solo existe en la dungeon
+	if inMainGame then return end -- el SheriffRex solo existe en la dungeon
 
 	while true do
 		local now = os.clock()
@@ -1463,15 +1476,15 @@ task.spawn(function()
 				local model = findToyRex()
 				if model then
 					toyrexState.target = model
-					print("[NPCPath] ToyRex detectado, monitorizando su vida...")
+					print("[NPCPath] SheriffRex detectado, monitorizando su vida...")
 				end
 			end
 		else
-			-- Monitorizar la vida del ToyRex hasta que llegue a 0
+			-- Monitorizar la vida del SheriffRex hasta que llegue a 0
 			local hum = toyrexState.target:FindFirstChildOfClass("Humanoid", true)
 			local dead = (not hum) or hum.Health <= 0 or toyrexState.target.Parent == nil
 			if dead then
-				print("[NPCPath] ToyRex murio, reset del personaje en "
+				print("[NPCPath] SheriffRex murio, reset del personaje en "
 					.. CONFIG.TOYREX_RESET_DELAY .. "s")
 				task.wait(CONFIG.TOYREX_RESET_DELAY)
 
@@ -1758,7 +1771,7 @@ local function findNextCleanupTarget()
 
 	-- 3. DividerBlocks de los Divider_Gate de los minimapas NO-City
 	-- NOTA: el gate de City no lleva DividerBlocks, sus equivalentes
--- visuales son los Buildings (paso 2), por eso aqui se excluye.
+	-- visuales son los Buildings (paso 2), por eso aqui se excluye.
 	for _, map in ipairs(dm:GetChildren()) do
 		if map:IsA("Folder") and map.Name ~= "City" then
 			for _, gateName in ipairs({"Divider_Gate1", "Divider_Gate2"}) do
@@ -1794,6 +1807,69 @@ task.spawn(function()
 			print("[NPCPath] Eliminando decorado local: " .. target:GetFullName())
 			target.Parent = nil
 		end
+	end
+end)
+
+-- ==================== No-colision en obstaculos de City ====================
+-- OBJETIVO: quitar la colision (CanCollide = false) en el CLIENTE de:
+--  - Door y Cabinet de los 3 switches (City.Goals.Switches.Switch1/2/3)
+--  - ReaderBox del Reader del Gate2 (City.Divider_Gate2.Gate2.Reader)
+-- Son los obstaculos fisicos que bloquean el paso del auto path hacia los
+-- GoalPrompt (el prompt del switch vive en el Cabinet y el del gate en el
+-- ReaderBox). NOTA: al ser un LocalScript el cambio es SOLO local (el
+-- servidor y otros jugadores no se ven afectados), igual que el resto de
+-- manipulaciones de este script.
+-- NOTA: se reintenta periodicamente hasta conseguirlo porque el DungeonMap
+-- (o alguna de sus partes) puede replicar tarde al cliente; cuando todo
+-- queda aplicado, el bucle termina.
+local function disableCityObstaclesCollision()
+	local dm = workspace:FindFirstChild("DungeonMap")
+	if not dm then return false end
+	local city = dm:FindFirstChild("City")
+	if not city then return false end
+
+	local done = true
+
+	-- Door y Cabinet de los 3 switches de City
+	local goals = city:FindFirstChild("Goals")
+	local switches = goals and goals:FindFirstChild("Switches")
+	if switches then
+		for _, switch in ipairs(switches:GetChildren()) do
+			for _, partName in ipairs({"Door", "Cabinet"}) do
+				local part = switch:FindFirstChild(partName)
+				if part and part:IsA("BasePart") then
+					part.CanCollide = false
+				else
+					done = false
+				end
+			end
+		end
+	else
+		done = false
+	end
+
+	-- ReaderBox del Reader del Gate2 de City
+	local divider = city:FindFirstChild("Divider_Gate2")
+	local gate2 = divider and divider:FindFirstChild("Gate2")
+	local reader = gate2 and gate2:FindFirstChild("Reader")
+	local readerBox = reader and reader:FindFirstChild("ReaderBox")
+	if readerBox and readerBox:IsA("BasePart") then
+		readerBox.CanCollide = false
+	else
+		done = false
+	end
+
+	return done
+end
+
+task.spawn(function()
+	if inMainGame then return end -- solo existe DungeonMap en la dungeon
+	while true do
+		if disableCityObstaclesCollision() then
+			print("[NPCPath] Colision desactivada: Door/Cabinet de los 3 switches y ReaderBox del Gate2 de City")
+			break
+		end
+		task.wait(2)
 	end
 end)
 
@@ -1930,27 +2006,27 @@ RunService.Heartbeat:Connect(function(dt)
 			local friendRoot = getFriendRoot(carryFriend)
 			if friendRoot then
 				local goal = friendRoot.Position + Vector3.new(0, CONFIG.CARRY_HEIGHT, 0)
-			local dist = (goal - hrp.Position).Magnitude
-			local bv = ensureVelocity(hrp)
+				local dist = (goal - hrp.Position).Magnitude
+				local bv = ensureVelocity(hrp)
 
 				if carryState.phase == "waiting" then
 					-- Esperando aceptacion: seguimos sobre el amigo por si
 					-- acepta tarde (no nos alejamos en plena espera)
 					if dist <= CONFIG.ARRIVE_DISTANCE then
 						bv.Velocity = Vector3.zero
-				else
+					else
 						local dir = goal - hrp.Position
 						if dir.Magnitude > 0 then
 							bv.Velocity = dir.Unit * CONFIG.SPEED
 						end
-				end
+					end
 
 					-- Timeout: no acepto en CARRY_WAIT_TIMEOUT -> reintentar
 					if now - carryState.requestSentAt >= CONFIG.CARRY_WAIT_TIMEOUT then
-					carryState.phase = "moving"
+						carryState.phase = "moving"
+					end
+					return
 				end
-				return
-			end
 
 				-- Fase moving (o idle): acercarse a 30 studs encima del amigo
 				if dist <= CONFIG.ARRIVE_DISTANCE then
@@ -2019,8 +2095,8 @@ RunService.Heartbeat:Connect(function(dt)
 					local d = (pos - hrp.Position).Magnitude
 					if d < bestDist then
 						bestDist = d
-					best = obj
-					bestPos = pos
+						best = obj
+						bestPos = pos
 					end
 				end
 			end
@@ -2272,7 +2348,7 @@ RunService.Heartbeat:Connect(function(dt)
 	end
 
 	local direction = goalPos - hrp.Position
-		local bv = ensureVelocity(hrp)
+	local bv = ensureVelocity(hrp)
 
 	if direction.Magnitude > 0 then
 		bv.Velocity = direction.Unit * CONFIG.SPEED
@@ -2287,11 +2363,15 @@ end)
 -- Controles (de arriba a abajo):
 --   Status ...... texto del objetivo actual (se refresca cada 0.5s)
 --   Enable ...... master switch del movimiento automatico
---   Colision .... activa/desactiva la no-colision (ver seccion Colision)
+--   Auto Pad .... activa/desactiva el sistema AutoDungeon (solo MAIN)
 --   Auto Press .. ir a los ProximityPrompts y activarlos
 --   Auto Pick Up  priorizar objetos de DungeonPickups
 --   Velocidad ... TextBox + OK para cambiar CONFIG.SPEED en vivo
 --   Auto Attack . forzar el Auto Attack de la topbar
+--   Auto Reset .. reset del personaje al morir el SheriffRex
+--   Auto Carry .. lista de amigos para pedir carry
+-- NOTA: la colision ya no tiene toggle: es fija por mapa
+-- (MAIN = colision normal, DUNGEON = sin colision).
 -- Tecla K muestra/oculta el panel. La ventana es arrastrable desde su barra.
 
 local screenGui = Instance.new("ScreenGui")
@@ -2488,74 +2568,62 @@ toggleBtn.MouseButton1Click:Connect(function()
 	updateStatus()
 end)
 
--- Collision toggle
-local collisionRow = Instance.new("Frame")
-collisionRow.Name = "CollisionRow"
-collisionRow.Size = UDim2.new(1, -20, 0, 28)
-collisionRow.Position = UDim2.new(0, 10, 0, 68)
-collisionRow.BackgroundTransparency = 1
-collisionRow.Parent = content
+-- Auto Pad toggle (sistema AutoDungeon: caminar al pad y entrar)
+local padRow = Instance.new("Frame")
+padRow.Name = "PadRow"
+padRow.Size = UDim2.new(1, -20, 0, 28)
+padRow.Position = UDim2.new(0, 10, 0, 68)
+padRow.BackgroundTransparency = 1
+padRow.Parent = content
 
-local collisionLabel = Instance.new("TextLabel")
-collisionLabel.Size = UDim2.new(0.7, 0, 1, 0)
-collisionLabel.BackgroundTransparency = 1
-collisionLabel.Text = "Colision"
-collisionLabel.TextColor3 = Color3.fromRGB(220, 220, 225)
-collisionLabel.Font = Enum.Font.Gotham
-collisionLabel.TextSize = 13
-collisionLabel.TextXAlignment = Enum.TextXAlignment.Left
-collisionLabel.Parent = collisionRow
+local padLabel = Instance.new("TextLabel")
+padLabel.Size = UDim2.new(0.7, 0, 1, 0)
+padLabel.BackgroundTransparency = 1
+padLabel.Text = "Auto Pad"
+padLabel.TextColor3 = Color3.fromRGB(220, 220, 225)
+padLabel.Font = Enum.Font.Gotham
+padLabel.TextSize = 13
+padLabel.TextXAlignment = Enum.TextXAlignment.Left
+padLabel.Parent = padRow
 
-local collisionBtn = Instance.new("TextButton")
-collisionBtn.Name = "Toggle"
-collisionBtn.Size = UDim2.new(0.24, 0, 0.7, 0)
-collisionBtn.Position = UDim2.new(0.74, 0, 0.15, 0)
-collisionBtn.BackgroundColor3 = Color3.fromRGB(55, 55, 62)
-collisionBtn.Text = ""
-collisionBtn.AutoButtonColor = false
-collisionBtn.Parent = collisionRow
+local padBtn = Instance.new("TextButton")
+padBtn.Name = "Toggle"
+padBtn.Size = UDim2.new(0.24, 0, 0.7, 0)
+padBtn.Position = UDim2.new(0.74, 0, 0.15, 0)
+padBtn.BackgroundColor3 = Color3.fromRGB(55, 55, 62)
+padBtn.Text = ""
+padBtn.AutoButtonColor = false
+padBtn.Parent = padRow
 
-local collisionCorner = Instance.new("UICorner")
-collisionCorner.CornerRadius = UDim.new(1, 0)
-collisionCorner.Parent = collisionBtn
+local padCorner = Instance.new("UICorner")
+padCorner.CornerRadius = UDim.new(1, 0)
+padCorner.Parent = padBtn
 
-local collisionKnob = Instance.new("Frame")
-collisionKnob.Size = UDim2.new(0.4, 0, 0.8, 0)
-collisionKnob.Position = UDim2.new(0.55, 0, 0.1, 0)
-collisionKnob.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
-collisionKnob.BorderSizePixel = 0
-collisionKnob.Parent = collisionBtn
+local padKnob = Instance.new("Frame")
+padKnob.Size = UDim2.new(0.4, 0, 0.8, 0)
+padKnob.Position = UDim2.new(0.05, 0, 0.1, 0)
+padKnob.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+padKnob.BorderSizePixel = 0
+padKnob.Parent = padBtn
 
-local collisionKnobCorner = Instance.new("UICorner")
-collisionKnobCorner.CornerRadius = UDim.new(1, 0)
-collisionKnobCorner.Parent = collisionKnob
+local padKnobCorner = Instance.new("UICorner")
+padKnobCorner.CornerRadius = UDim.new(1, 0)
+padKnobCorner.Parent = padKnob
 
-local function setCollisionVisual(on)
-	collisionBtn.BackgroundColor3 = on
+local function setAutoPadVisual(on)
+	padBtn.BackgroundColor3 = on
 		and Color3.fromRGB(75, 195, 115)
 		or Color3.fromRGB(55, 55, 62)
-	collisionKnob.Position = on
+	padKnob.Position = on
 		and UDim2.new(0.55, 0, 0.1, 0)
 		or UDim2.new(0.05, 0, 0.1, 0)
 end
 
-setCollisionVisual(collisionEnabled)
+setAutoPadVisual(autoPadEnabled)
 
-collisionBtn.MouseButton1Click:Connect(function()
-	collisionEnabled = not collisionEnabled
-	setCollisionVisual(collisionEnabled)
-
-	-- Al desactivar, restaurar la colision del HumanoidRootPart
-	-- (el resto de partes las gestiona el Humanoid)
-	if not collisionEnabled then
-		local char = LocalPlayer.Character
-		if char then
-			local hrp = char:FindFirstChild("HumanoidRootPart")
-			if hrp then
-				hrp.CanCollide = true
-			end
-		end
-	end
+padBtn.MouseButton1Click:Connect(function()
+	autoPadEnabled = not autoPadEnabled
+	setAutoPadVisual(autoPadEnabled)
 end)
 
 -- Auto collect toggle
@@ -2810,7 +2878,7 @@ atkBtn.MouseButton1Click:Connect(function()
 	end
 end)
 
--- Auto Reset toggle (reset al morir el ToyRex)
+-- Auto Reset toggle (reset al morir el SheriffRex)
 local resetRow = Instance.new("Frame")
 resetRow.Name = "ResetRow"
 resetRow.Size = UDim2.new(1, -20, 0, 28)
@@ -3015,7 +3083,7 @@ task.spawn(function()
 			if enabled then
 				updateStatus()
 			end
-	else
+		else
 			break
 		end
 		task.wait(0.5)
