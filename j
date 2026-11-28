@@ -1897,11 +1897,17 @@ end
 -- NOTA: al ser un LocalScript la eliminacion es SOLO local (el servidor
 -- y otros jugadores siguen viendo los builds); su proposito es aliviar
 -- el renderizado/memoria del propio cliente.
-local BUILD_FOLDER_NAMES = {"Area1Build", "Area2Build", "Area3Build", "Skyline"}
+local BUILD_FOLDER_NAMES = {"Area1Build", "Area2Build", "Area3Build"}
+-- NOTA: la carpeta Skyline NO se borra completa: dentro de ella vive el
+-- OuterGround (el suelo exterior del minimapa) que debe conservarse. En su
+-- lugar, el paso 1b elimina uno por uno los hijos de Skyline exceptuando
+-- los que se llamen OuterGround.
+local SKYLINE_KEEP_NAMES = {"OuterGround"}
 
 -- Siguiente objetivo de limpieza. Orden de barrido:
---  1. Carpetas de build y Skyline (Area1Build/2/3, Skyline) de cualquier
---     minimapa
+--  1. Carpetas de build (Area1Build/2/3) de cualquier minimapa
+--  1b. Hijos de Skyline de cualquier minimapa EXCEPTO OuterGround
+--      (la carpeta Skyline NO se elimina completa para conservar el suelo)
 --  2. Models "Building" dentro de City.Divider_Gate1/Divider_Gate2
 --  2b. Hojas del Gate2 (LeafL/LeafR) y Parts "GapWall" dentro de
 --      City.Divider_Gate2
@@ -1914,12 +1920,29 @@ local function findNextCleanupTarget()
 	local dm = workspace:FindFirstChild("DungeonMap")
 	if not dm then return nil end
 
-	-- 1. Carpetas de build y Skyline de cualquier minimapa
+	-- 1. Carpetas de build de cualquier minimapa
 	for _, map in ipairs(dm:GetChildren()) do
 		if map:IsA("Folder") then
 			for _, name in ipairs(BUILD_FOLDER_NAMES) do
 				local f = map:FindFirstChild(name)
 				if f then return f end
+			end
+		end
+	end
+
+	-- 1b. Contenido de Skyline EXCEPTO OuterGround (uno por uno)
+	-- Las carpetas Skyline tienen cientos de partes de decorado (Tower,
+	-- TowerGlass, TowerTop, WindowRow, PylonBeam, KitOct...) pero tambien
+	-- el OuterGround, que es el suelo exterior y debe permanecer.
+	for _, map in ipairs(dm:GetChildren()) do
+		if map:IsA("Folder") then
+			local skyline = map:FindFirstChild("Skyline")
+			if skyline then
+				for _, child in ipairs(skyline:GetChildren()) do
+					if not table.find(SKYLINE_KEEP_NAMES, child.Name) then
+						return child
+					end
+				end
 			end
 		end
 	end
@@ -2145,6 +2168,70 @@ task.spawn(function()
 	while true do
 		if disableCityObstaclesCollision() then
 			print("[NPCPath] Colision desactivada: Door/Cabinet de los 3 switches y ReaderBox del Gate2 de City")
+			break
+		end
+		task.wait(2)
+	end
+end)
+
+-- ==================== No-colision en obstaculos de Neon ====================
+-- OBJETIVO: quitar la colision (CanCollide = false) en el CLIENTE de:
+--  - TODOS los descendientes de los Models Node1/Node2/Node3 de
+--    Neon.Goals.Switches (los nodos del puzzle que bloquean el paso)
+--  - TODOS los descendientes de Neon.Divider_Gate2 (Gate2, DividerBlocks,
+--    Buttress, GateStreet, etc.)
+-- Igual que la seccion de City: el cambio es SOLO local (el servidor y
+-- otros jugadores no se ven afectados) y se reintenta periodicamente
+-- hasta conseguirlo porque el Neon (o alguna de sus partes) puede
+-- replicar tarde al cliente; cuando todo queda aplicado, el bucle termina.
+local function setDescendantsCanCollideFalse(inst)
+	for _, desc in ipairs(inst:GetDescendants()) do
+		if desc:IsA("BasePart") then
+			desc.CanCollide = false
+		end
+	end
+end
+
+local function disableNeonObstaclesCollision()
+	local dm = workspace:FindFirstChild("DungeonMap")
+	if not dm then return false end
+	local neon = dm:FindFirstChild("Neon")
+	if not neon then return false end
+
+	local done = true
+
+	-- Node1/Node2/Node3 de Neon.Goals.Switches
+	local goals = neon:FindFirstChild("Goals")
+	local switches = goals and goals:FindFirstChild("Switches")
+	if switches then
+		for _, nodeName in ipairs({"Node1", "Node2", "Node3"}) do
+			local node = switches:FindFirstChild(nodeName)
+			if node then
+				setDescendantsCanCollideFalse(node)
+			else
+				done = false
+			end
+		end
+	else
+		done = false
+	end
+
+	-- Todo el Divider_Gate2 de Neon (Gate2, DividerBlocks, Buttress...)
+	local gate2 = neon:FindFirstChild("Divider_Gate2")
+	if gate2 then
+		setDescendantsCanCollideFalse(gate2)
+	else
+		done = false
+	end
+
+	return done
+end
+
+task.spawn(function()
+	if inMainGame then return end -- solo existe DungeonMap en la dungeon
+	while true do
+		if disableNeonObstaclesCollision() then
+			print("[NPCPath] Colision desactivada: Node1/2/3 de Switches y todo el Divider_Gate2 de Neon")
 			break
 		end
 		task.wait(2)
