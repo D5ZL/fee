@@ -464,6 +464,13 @@ local function runAutoDungeonStart()
 		timeout = timeout or 12
 		hum:MoveTo(target)
 		local t0 = os.clock()
+		-- Deteccion de atasco: si la posicion no avanza, el MoveTo esta
+		-- bloqueado por geometria (el AutoPad no usa PathfindingService).
+		-- Sin progreso -> saltar; si sigue bloqueado -> avanzar el CFrame
+		-- del HRP directamente hacia el objetivo (el personaje es del
+		-- cliente, asi que el movimiento replica al servidor solo).
+		local lastPos = hrp.Position
+		local lastProgressAt = os.clock()
 		while os.clock() - t0 < timeout do
 			char, hrp, hum = getChar()
 			if not char then return "dead" end
@@ -482,6 +489,22 @@ local function runAutoDungeonStart()
 			local flat = Vector3.new(hrp.Position.X - target.X, 0, hrp.Position.Z - target.Z)
 			if flat.Magnitude <= 1 then
 				return "ok"
+			end
+			-- Atasco: sin progreso en 2s -> saltar; sin progreso en 4s ->
+			-- empujon de CFrame de 8 studs hacia el objetivo (se repite
+			-- cada 4s de atasco hasta llegar o agotar el timeout). Asi el
+			-- AutoPad NUNCA queda parado mirando al pad sin avanzar.
+			if (lastPos - hrp.Position).Magnitude < 0.25 then
+				if os.clock() - lastProgressAt >= 2 then
+					hum.Jump = true
+				end
+				if os.clock() - lastProgressAt >= 4 then
+					local step = math.min(flat.Magnitude, 8)
+					hrp.CFrame = CFrame.new(hrp.Position + flat.Unit * step)
+				end
+			else
+				lastPos = hrp.Position
+				lastProgressAt = os.clock()
 			end
 			hum:MoveTo(target)
 			task.wait(0.2)
@@ -724,6 +747,15 @@ local function runAutoDungeonStart()
 				print("[AutoDungeonStart] Atajo: en el pad como lider del party, pulsando START")
 				return doStart()
 			end
+			-- Atajo PASAJERO: ya dentro del pad con la GUI visible y un
+			-- party registrado del que NO somos lider: ir directo a
+			-- doStart, que espera a que el lider pulse START. Antes cada
+			-- reintento re-caminaba las fases 1-2 (salir del pad y volver
+			-- a entrar), perdiendo tiempo y arriesgando perder el join.
+			if guiVisible() and partyData ~= nil and not amLeader() and not partyLaunching() then
+				print("[AutoDungeonStart] Atajo: en el pad como pasajero, esperando al lider")
+				return doStart()
+			end
 			local char, hrp, hum = getChar()
 			if not char then return "dead" end
 			local level, occupied = scan()
@@ -811,7 +843,15 @@ local function runAutoDungeonStart()
 			print("[AutoDungeonStart] Iniciando attempt()")
 			local status = attempt()
 			print("[AutoDungeonStart] attempt() termino con estado: " .. tostring(status))
-			if status == "ok" or status == "dead" or status == "hopped" then break end
+			-- SOLO el exito ("ok") y el server-hop ("hopped") terminan el
+			-- ciclo. TODO lo demas REINTENTA: antes, un "dead" momentaneo
+			-- (personaje sin HRP/Humanoid un instante, sin haber muerto de
+			-- verdad) abortaba el bucle para siempre y el AutoPad quedaba
+			-- congelado sin volver a ir al pad nunca (bug: "va al pad una
+			-- vez y si falla no hace nada"). Si el personaje murio de
+			-- verdad, el break de arriba (Character ~= character) corta
+			-- el ciclo y el respawn relanza uno nuevo.
+			if status == "ok" or status == "hopped" then break end
 			task.wait(0.5)
 		end
 	end
