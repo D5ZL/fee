@@ -2051,39 +2051,59 @@ local function updateNest(hrpPos, now)
 end
 
 -- ==================== Reset Character al limpiar la wave 6 de Neon ====================
--- FUNCIONA POR EVENTOS (ya NO escanea el SheriffRex): el servidor avisa
--- al cliente por ReplicatedStorage.DungeonRemote (mismo canal que usa
--- DungeonClient para el HUD):
---  - {t = "wave", theme = <mapa>, wave = <N>, total = ..., left = ...}
---    -> empieza una nueva wave (guarda el tema y numero actuales)
---  - {t = "break"} -> la wave quedo LIMPIA (todos los NPCs muertos)
--- FLUJO:
---  1. Con cada evento "wave" se actualiza el tema/numero de wave actual.
---  2. Si el tema es RESET_THEME ("Neon") y la wave es RESET_WAVE (6),
---     el reset queda ARMADO: espera a que esa ronda 6 se limpie.
---  3. Al llegar el evento "break" con el reset armado (ronda 6 de Neon
---     limpia), se espera RESET_DELAY (5) segundos y se ejecuta el RESET
+-- SISTEMA VIEJO (NPCPathOld) PORTEADO: el sistema nuevo basado en el
+-- evento "break" nunca disparaba el reset pasada la ronda 6, asi que
+-- volvemos al disparador que SI funciona: la RECOMPENSA.
+-- FUNCIONA ESCUCHANDO AL DUNGEONREMOTE (el mismo RemoteEvent que alimenta
+-- la WaveBar de la GUI del dungeon):
+--  1. El servidor envia {t = "wave", theme = ..., wave = N, ...} cada vez
+--     que EMPIEZA una ronda.
+--  2. Cuando llega una ronda cuyo tema CONTIENE "Neon" (coincidencia por
+--     subcadena, como el sistema viejo) y cuyo numero es RESET_WAVE (6),
+--     el sistema se ARMA a la espera del final.
+--  3. Al limpiar la ronda (ya no quedan mobs) el servidor envia la
+--     recompensa {t = "reward", ...}; al recibirla con el sistema armado
+--     se espera RESET_DELAY (5) segundos y se ejecuta el RESET
 --     CHARACTER (BreakJoints), seguido de un cooldown de
 --     RESET_COOLDOWN (1) segundos para evitar el anti-cheat.
---  4. Cualquier "wave" posterior re-evalua el armado (el reset solo se
---     dispara una vez por la wave 6 de Neon).
+--  4. Cada "wave" posterior re-evalua el armado (si la ronda armada no
+--     llega a dar recompensa, una wave nueva lo desarma: corrige el bug
+--     del sistema viejo del "armed" pegado).
 -- NOTA: solo corre en la dungeon (en el main no hay waves).
 -- Toggle de la GUI: controla el reset automatico (activado por defecto;
 -- se puede desactivar desde el panel "Auto Reset")
 local autoResetEnabled = true
 
 local resetState = {
-	theme = nil,   -- tema del mapa de la wave actual (data.theme del evento "wave")
-	wave = nil,    -- numero de la wave actual (data.wave del evento "wave")
-	armed = false, -- true cuando la wave 6 de Neon esta activa y el reset
-	-- espera a que esa ronda se limpie
+	armed = false, -- true mientras la ronda 6 de Neon esta en curso
+	busy = false,  -- true mientras se ejecuta el reset + cooldown
 }
 
--- La wave actual coincide con la wave de reset (comparacion del tema
--- insensible a mayusculas)
+-- La ronda actual es la ronda de reset (tema por SUBCADENA como el
+-- sistema viejo: un tema "Neon City" tambien cuenta; insensible a
+-- mayusculas)
 local function isResetWave(theme, wave)
-	return theme ~= nil and wave == CONFIG.RESET_WAVE
-		and string.lower(tostring(theme)) == string.lower(CONFIG.RESET_THEME)
+	return wave == CONFIG.RESET_WAVE
+		and string.find(string.lower(tostring(theme or "")),
+			string.lower(CONFIG.RESET_THEME), 1, true) ~= nil
+end
+
+-- Ejecuta el reset del personaje (mismo metodo que el boton de reset)
+local function doResetCharacter()
+	resetState.busy = true
+	resetState.armed = false
+	task.wait(CONFIG.RESET_DELAY)
+
+	local char = LocalPlayer.Character
+	if char and char.Parent then
+		char:BreakJoints()
+	else
+		warn("[NPCPath] Reset omitido: sin personaje")
+	end
+
+	-- Cooldown de 1s para evitar el anti-cheat (igual que el boton de reset)
+	task.wait(CONFIG.RESET_COOLDOWN)
+	resetState.busy = false
 end
 
 task.spawn(function()
@@ -2099,42 +2119,34 @@ task.spawn(function()
 			task.wait(0.5)
 		end
 	end
-	print("[NPCPath] Reset por ronda conectado: wave " .. CONFIG.RESET_WAVE .. " de " .. CONFIG.RESET_THEME)
+	print("[NPCPath] Reset por ronda conectado (sistema viejo, disparo por reward): ronda "
+		.. CONFIG.RESET_WAVE .. " de " .. CONFIG.RESET_THEME)
 
-	remote.OnClientEvent:Connect(function(data)
-		if type(data) ~= "table" or not autoResetEnabled then
+	remote.OnClientEvent:Connect(function(msg)
+		if inMainGame or type(msg) ~= "table" or not autoResetEnabled then
 			return
 		end
 
-		if data.t == "wave" then
-			resetState.theme = data.theme
-			resetState.wave = data.wave
-			local armedNow = isResetWave(data.theme, data.wave)
-			if armedNow and not resetState.armed then
-				resetState.armed = true
-				print("[NPCPath] Wave " .. CONFIG.RESET_WAVE .. " de " .. tostring(data.theme) .. " activa: reset armado hasta limpiar la ronda")
-			elseif not armedNow then
+		if msg.t == "wave" then
+			-- ¿Empieza la ronda 6 de un mapa con "Neon" en el tema?
+			local armedNow = isResetWave(msg.theme, msg.wave)
+			if armedNow then
+				if not resetState.armed and not resetState.busy then
+					resetState.armed = true
+					print("[NPCPath] Ronda " .. msg.wave .. " de " .. tostring(msg.theme)
+						.. " detectada: reset al recibir la recompensa")
+				end
+			else
+				-- Una wave distinta desarma el sistema (corrige el bug del
+				-- sistema viejo: armed quedaba pegado si la reward no llegaba)
 				resetState.armed = false
 			end
-		elseif data.t == "break" and resetState.armed then
-			-- Ronda 6 de Neon limpia (todos los NPCs muertos): reset
-			resetState.armed = false
-			print("[NPCPath] Ronda " .. CONFIG.RESET_WAVE .. " de " .. CONFIG.RESET_THEME .. " limpia, reset del personaje en "
-				.. CONFIG.RESET_DELAY .. "s")
-			task.wait(CONFIG.RESET_DELAY)
-
-			-- RESET CHARACTER: mismo metodo que el boton de reset
-			-- (BreakJoints)
-			local char = LocalPlayer.Character
-			if char and char.Parent then
-				char:BreakJoints()
-			else
-				warn("[NPCPath] Reset omitido: sin personaje")
-			end
-
-			-- Cooldown de 1s para evitar el anti-cheat; despues el
-			-- sistema sigue escuchando nuevas waves
-			task.wait(CONFIG.RESET_COOLDOWN)
+		elseif msg.t == "reward" and resetState.armed and not resetState.busy then
+			-- Ronda limpiada y recompensa recibida: reset del personaje
+			print("[NPCPath] Recompensa recibida tras limpiar la ronda "
+				.. CONFIG.RESET_WAVE .. " de " .. CONFIG.RESET_THEME
+				.. ", reset del personaje en " .. CONFIG.RESET_DELAY .. "s")
+			task.spawn(doResetCharacter)
 		end
 	end)
 end)
