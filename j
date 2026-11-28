@@ -241,6 +241,41 @@ local function runAutoDungeonStart()
 	end
 	print("[AutoDungeonStart] PadTrigger encontrado @ " .. tostring(pad.Position))
 
+	-- ==================== Estado del party (LIDER) ====================
+	-- El juego broadcastea los datos del party (leader, members,
+	-- launching) por DungeonPartyRemote.OnClientEvent, y el boton START
+	-- del juego SOLO aparece/funciona para el LIDER del party (en
+	-- DungeonPartyClient: leader == LocalPlayer.UserId); el servidor
+	-- valida lo mismo al recibir "start".
+	-- BUG QUE ESTO ARREGLA: cuando el carrier lleva al pasajero al pad,
+	-- AMBOS hacen "join" (el cliente del juego lo dispara solo, por
+	-- proximidad al PadStone, sin importar el carry). Si el join del
+	-- pasajero se registro primero, el LIDER del party es el PASAJERO:
+	-- el "start" del carrier es rechazado por el servidor y el grupo
+	-- se queda en el pad para siempre (ademas guardLaunch assumia exito
+	-- al agotar su ventana, asi que nadie reintentaba jamas).
+	-- SOLUCION: guardar el estado del party y pulsar START solo desde
+	-- el lado que es LIDER (incluido el pasajero carry, que antes estaba
+	-- bloqueado en la Fase 0 esperando al carrier); si no somos lider,
+	-- esperar a que el lider lance.
+	local partyData = nil
+	remote.OnClientEvent:Connect(function(data)
+		if type(data) == "table" then
+			if data.t == "party" then
+				partyData = data
+			elseif data.t == "error" then
+				-- el servidor rechaza join/start con un mensaje: log para diagnostico
+				print("[AutoDungeonStart] Error del servidor: " .. tostring(data.text))
+			end
+		end
+	end)
+	local function amLeader()
+		return partyData ~= nil and partyData.leader == LocalPlayer.UserId
+	end
+	local function partyLaunching()
+		return partyData ~= nil and partyData.launching == true
+	end
+
 	local padCenter = pad.Position
 	local halfX = pad.Size.X / 2
 	local halfZ = pad.Size.Z / 2
@@ -456,13 +491,26 @@ local function runAutoDungeonStart()
 
 	local function guardLaunch()
 		local t0 = os.clock()
-		while os.clock() - t0 < LAUNCH_WINDOW do
+		while true do
 			local char, hrp, hum = getChar()
 			if not char then return false end
 			if not guiVisible() or distToPad(hrp.Position) > 25 then
 				launched = true
 				print("[AutoDungeonStart] Lanzado a la mazmorra")
 				return true
+			end
+			-- el servidor acepto el START (party en "launching"): darle
+			-- tiempo extra mas alla de la ventana normal mientras completa
+			-- el teletransporte
+			local window = partyLaunching() and 20 or LAUNCH_WINDOW
+			if os.clock() - t0 > window then
+				-- NOTA: antes, al agotar la ventana se assumia exito
+				-- (launched = true / return true), lo que congelaba el sistema
+				-- cuando el start era rechazado (la GUI seguia visible, nadie
+				-- reintentaba y el grupo nunca entraba a la dungeon).
+				-- Ahora: sin señal de lanzamiento = fallo -> "retry".
+			print("[AutoDungeonStart] Sin lanzamiento tras START, reintentando")
+				return false
 			end
 			local level, occupied = scan()
 			updateBlocked(level, occupied)
@@ -474,8 +522,53 @@ local function runAutoDungeonStart()
 			end
 			task.wait(0.1)
 		end
-		launched = true
-		return true
+	end
+
+	-- Pulsa START (solo si somos el LIDER del party: el servidor rechaza
+	-- el start de cualquier otro miembro) y vigila el lanzamiento. Si
+	-- no somos lider, espera a que el lider lance (el amigo whitelist
+	-- tambien tiene este script y pulsara START desde su lado si el es
+	-- el lider, aunque nos este cargando al pad).
+	local function doStart()
+		-- WHITELIST: no lanzarse solo si un amigo acaba de unirse
+		while whitelistHold do
+			if not autoPadEnabled then return "disabled" end
+			task.wait(0.5)
+		end
+		if not guiVisible() then
+			-- el watcher nos saco del pad mientras esperabamos al amigo
+			return "retry"
+		end
+		if partyLaunching() then
+			-- ya aceptaron un START previo: solo vigilar el lanzamiento
+			return guardLaunch() and "ok" or "retry"
+		end
+		if not amLeader() then
+			-- no somos lider: NO enviar start (el servidor lo rechazaria
+			-- con "only the leader can start" y el grupo no entraria).
+			-- Esperar al lider; si no lanza a tiempo, reintentar.
+			local t0 = os.clock()
+			while os.clock() - t0 < 20 do
+				if not autoPadEnabled then return "disabled" end
+				if whitelistHold then return "hold" end
+				local char, hrp, hum = getChar()
+				if not char then return "dead" end
+				if not guiVisible() or distToPad(hrp.Position) > 25 or partyLaunching() then
+					launched = true
+					print("[AutoDungeonStart] Lanzado a la mazmorra (START del lider)")
+					return "ok"
+				end
+				task.wait(0.5)
+			end
+			print("[AutoDungeonStart] El lider no pulso START a tiempo, reintentando")
+			return "retry"
+		end
+		remote:FireServer("start")
+		print("[AutoDungeonStart] START enviado (somos el lider), vigilando lanzamiento...")
+		if guardLaunch() then
+			return "ok"
+		end
+		return "retry"
 	end
 
 	-- ==================== Watcher de amigos whitelist (2-4 jugadores) ====================
@@ -617,9 +710,19 @@ local function runAutoDungeonStart()
 			-- WHITELIST: pausa mientras esperamos a un amigo whitelist o
 			-- mientras un amigo whitelist nos lleva cargados (el nos lleva
 			-- a la dungeon con su propio AutoPad)
-			while whitelistHold or isCarriedByWhitelistFriend() do
+			-- EXCEPCION LIDER: si ya estamos dentro del party como LIDER con
+			-- la GUI visible (tipico cuando el carrier nos lleva al pad y
+			-- nuestro "join" se registro primero que el suyo), SOMOS
+			-- nosotros quien debe pulsar START: no esperar al carrier,
+			-- ir directo a doStart.
+			while (whitelistHold or isCarriedByWhitelistFriend())
+				and not (guiVisible() and amLeader() and not partyLaunching()) do
 				if not autoPadEnabled then return "disabled" end
 				task.wait(0.5)
+			end
+			if guiVisible() and amLeader() and not partyLaunching() then
+				print("[AutoDungeonStart] Atajo: en el pad como lider del party, pulsando START")
+				return doStart()
 			end
 			local char, hrp, hum = getChar()
 			if not char then return "dead" end
@@ -688,21 +791,10 @@ local function runAutoDungeonStart()
 		end
 
 		-- Fase 3: START y vigilar el cooldown de lanzamiento
-		-- WHITELIST: no lanzarse solo si un amigo acaba de unirse
-		while whitelistHold do
-			if not autoPadEnabled then return "disabled" end
-			task.wait(0.5)
-		end
-		if not guiVisible() then
-			-- el watcher nos saco del pad mientras esperabamos al amigo
-			return "retry"
-		end
-		remote:FireServer("start")
-		print("[AutoDungeonStart] START enviado, vigilando lanzamiento...")
-		if guardLaunch() then
-			return "ok"
-		end
-		return "retry"
+		-- NOTA LIDER: el servidor solo acepta "start" del LIDER del
+		-- party; doStart comprueba el liderazgo y, si no lo somos, espera
+		-- a que el lider lance en vez de enviar un start rechazado
+		return doStart()
 	end
 
 	local function onCharacterAdded(character)
