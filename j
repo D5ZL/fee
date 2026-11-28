@@ -286,6 +286,11 @@ local function runAutoDungeonStart()
 	local PRECAUTION_DIST = 20
 	local DANGER_DIST = 10
 	local LAUNCH_WINDOW = 6 -- segundos de vigilancia tras pulsar START
+	local LAUNCH_GRACE = 5 -- segundos de gracia tras perder la GUI: el
+	-- START puede haber sido aceptado aunque el jugador, por inercia al
+	-- seguir caminando, se salio unos studs del rango del pad y la GUI
+	-- se quito. Durante la gracia se espera la confirmacion launching
+	-- del servidor; sin ella tras la gracia = fallo -> volver al pad.
 	local BLOCKED_TIMEOUT = 60 -- segundos bloqueado antes de server-hop
 	local STEP_STUDS = 1 -- acercamiento gradual al centro hasta que salga la GUI
 
@@ -517,16 +522,43 @@ local function runAutoDungeonStart()
 		while true do
 			local char, hrp, hum = getChar()
 			if not char then return false end
-			if not guiVisible() or distToPad(hrp.Position) > 25 then
+			-- UNICA senal de exito: el servidor acepto el START (party en
+			-- "launching"). NOTA: la dungeon es OTRO juego al que se nos
+			-- teletransporta, asi que tras el lanzamiento real este script
+			-- deja de importar aqui: no hay nada que verificar despues.
+			if partyLaunching() then
 				launched = true
-				print("[AutoDungeonStart] Lanzado a la mazmorra")
+				print("[AutoDungeonStart] Lanzamiento confirmado (party launching)")
 				return true
 			end
-			-- el servidor acepto el START (party en "launching"): darle
-			-- tiempo extra mas alla de la ventana normal mientras completa
-			-- el teletransporte
-			local window = partyLaunching() and 20 or LAUNCH_WINDOW
-			if os.clock() - t0 > window then
+			-- CASO GUI DESAPARECIDA: NO decidir de inmediato. Puede ser un
+			-- FALLO real (el join/START no funcionaron) O un exito en curso:
+			-- el jugador pudo pulsar START correctamente y, por inercia al
+			-- seguir caminando, salir unos studs del rango del pad, con lo
+			-- que la GUI se quita AUNQUE el servidor ya acepto el START.
+			-- SOLUCION: periodo de gracia (LAUNCH_GRACE): mientras dure, se
+			-- sigue esperando la confirmacion launching (que el servidor
+			-- broadcastea aunque ya no estemos en el rango del pad). Si
+			-- aparece -> exito. Si la gracia se agota sin confirmacion ->
+			-- fallo real, volver a caminar al pad desde la Fase 0 (el viejo
+			-- falso positivo congelaba el AutoPad eternamente tras UN solo
+			-- intento; eso es lo que se corrige aqui).
+			if not guiVisible() or distToPad(hrp.Position) > 25 then
+				print("[AutoDungeonStart] GUI desaparecida: esperando gracia de "
+					.. LAUNCH_GRACE .. "s para confirmar launching...")
+				local graceT0 = os.clock()
+				while os.clock() - graceT0 < LAUNCH_GRACE do
+					if partyLaunching() then
+						launched = true
+						print("[AutoDungeonStart] Lanzamiento confirmado durante la gracia (party launching)")
+						return true
+					end
+					task.wait(0.2)
+				end
+				print("[AutoDungeonStart] GUI desaparecida sin launching tras la gracia: fallo, volviendo al pad")
+				return false
+			end
+			if os.clock() - t0 > LAUNCH_WINDOW then
 				-- NOTA: antes, al agotar la ventana se assumia exito
 				-- (launched = true / return true), lo que congelaba el sistema
 				-- cuando el start era rechazado (la GUI seguia visible, nadie
@@ -576,10 +608,33 @@ local function runAutoDungeonStart()
 				if whitelistHold then return "hold" end
 				local char, hrp, hum = getChar()
 				if not char then return "dead" end
-				if not guiVisible() or distToPad(hrp.Position) > 25 or partyLaunching() then
+				-- Exito SOLO si el lider lanzo de verdad (party launching).
+				-- CASO GUI DESAPARECIDA: misma logica de gracia que guardLaunch:
+				-- la GUI puede quitarse porque el lider (o nosotros, por inercia
+				-- al caminar) salio del rango del pad AUNQUE el START ya fue
+				-- aceptado. Durante LAUNCH_GRACE se espera la confirmacion
+				-- launching; sin ella tras la gracia = fallo -> volver al pad.
+				if partyLaunching() then
 					launched = true
 					print("[AutoDungeonStart] Lanzado a la mazmorra (START del lider)")
 					return "ok"
+				end
+				if not guiVisible() or distToPad(hrp.Position) > 25 then
+					print("[AutoDungeonStart] GUI desaparecida (esperando lider): gracia de "
+						.. LAUNCH_GRACE .. "s para confirmar launching...")
+					local graceT0 = os.clock()
+						while os.clock() - graceT0 < LAUNCH_GRACE do
+							if not autoPadEnabled then return "disabled" end
+							if whitelistHold then return "hold" end
+							if partyLaunching() then
+								launched = true
+								print("[AutoDungeonStart] Lanzado a la mazmorra (START del lider, confirmado en gracia)")
+								return "ok"
+						end
+						task.wait(0.2)
+						end
+					print("[AutoDungeonStart] GUI desaparecida sin START del lider tras la gracia: fallo, volviendo al pad")
+					return "retry"
 				end
 				task.wait(0.5)
 			end
@@ -2021,7 +2076,7 @@ local resetState = {
 	theme = nil,   -- tema del mapa de la wave actual (data.theme del evento "wave")
 	wave = nil,    -- numero de la wave actual (data.wave del evento "wave")
 	armed = false, -- true cuando la wave 6 de Neon esta activa y el reset
-	                -- espera a que esa ronda se limpie
+	-- espera a que esa ronda se limpie
 }
 
 -- La wave actual coincide con la wave de reset (comparacion del tema
