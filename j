@@ -45,6 +45,9 @@
 	                          (fusionado del antiguo script AutoDungeonStart)
 	 - GUI ................. panel con toggles (tecla K para mostrar/ocultar)
 	 - Keybinds / Draggable movimientos de la ventana
+ - Anti-Lag ............ anti-AFK (evita el kick de idle) +
+                          optimizacion grafica del cliente (sombras,
+                          niebla, efectos, particulas, decals...)
 
 	NOTA PARA ANALISIS: todo comentario con "NOTA:" explica una decision de
 	diseno no obvia (por que se hace asi y no de otra forma).
@@ -459,6 +462,74 @@ if inMainGame then
 	-- (WaitForChild del remote/pad puede tardar varios segundos)
 	task.spawn(runAutoDungeonStart)
 end
+
+-- ==================== Anti-Lag (anti-AFK + optimizacion grafica) ====================
+-- OBJETIVO: reducir el consumo del cliente en sesiones largas de auto path:
+--  1. Anti-AFK: cuando Roblox marca al jugador como idle (20 min sin
+--     input), se captura el controlador y se simula un click para
+--     evitar el kick automatico.
+--  2. Optimizacion grafica: apaga sombras globales y niebla, baja el
+--     brillo a 0, fuerza la calidad de render al minimo, desactiva los
+--     efectos de post-proceso del Lighting, y simplifica el decorado
+--     visual de las instancias (materiales Plastic sin reflectance,
+--     decals/textures invisibles, particulas y trails con lifetime 0,
+--     explosiones minimizadas, Fire/SpotLight/Smoke apagados).
+-- NOTA: NO se toca ninguna propiedad de agua del Terrain (WaterWaveSize,
+-- WaterWaveSpeed, WaterReflectance, WaterTransparency) porque este
+-- juego NO tiene agua.
+-- NOTA: como el resto de este script, los cambios en instancias son
+-- SOLO locales (el servidor y otros jugadores no se ven afectados).
+-- NOTA: se aplica una pasada inicial sobre todo lo existente y se
+-- conecta game.DescendantAdded para capturar instancias que repliquen
+-- tarde al cliente (mismo patron que el resto de secciones).
+local VirtualUser = game:GetService("VirtualUser")
+
+-- Anti-AFK: reaccion al evento Idled del LocalPlayer
+LocalPlayer.Idled:Connect(function()
+	VirtualUser:CaptureController()
+	VirtualUser:ClickButton2(Vector2.new())
+end)
+
+-- Optimizacion del Lighting y de la calidad de render
+local Lighting = game:GetService("Lighting")
+Lighting.GlobalShadows = false
+Lighting.FogEnd = 9e9
+Lighting.Brightness = 0
+settings().Rendering.QualityLevel = Enum.QualityLevel.Level01
+
+-- Aplica la optimizacion grafica a una instancia (idempotente).
+-- Los PostEffect (Bloom, Blur, SunRays...) viven como hijos del Lighting,
+-- que tambien es descendiente de game, asi que quedan cubiertos aqui.
+local function optimizeForLag(v)
+	if v:IsA("BasePart") then
+		v.Material = Enum.Material.Plastic
+		v.Reflectance = 0
+	elseif v:IsA("Decal") or v:IsA("Texture") then
+		v.Transparency = 1
+	elseif v:IsA("ParticleEmitter") or v:IsA("Trail") then
+		v.Lifetime = NumberRange.new(0)
+	elseif v:IsA("Explosion") then
+		v.BlastPressure = 1
+		v.BlastRadius = 1
+	elseif v:IsA("Fire") or v:IsA("SpotLight") or v:IsA("Smoke") then
+		v.Enabled = false
+	elseif v:IsA("PostEffect") then
+		v.Enabled = false
+	end
+end
+
+-- Pasada inicial sobre todo lo que ya existe en el cliente
+task.spawn(function()
+	for _, v in ipairs(game:GetDescendants()) do
+		pcall(optimizeForLag, v)
+	end
+	print("[NPCPath] Anti-Lag: pasada inicial de optimizacion grafica completada")
+end)
+
+-- Capturar instancias que repliquen tarde al cliente
+game.DescendantAdded:Connect(function(v)
+	pcall(optimizeForLag, v)
+end)
 
 -- ==================== Config ====================
 -- Constantes ajustables. La velocidad se puede cambiar en la GUI (TextBox + OK).
