@@ -509,7 +509,7 @@ local function runAutoDungeonStart()
 				-- cuando el start era rechazado (la GUI seguia visible, nadie
 				-- reintentaba y el grupo nunca entraba a la dungeon).
 				-- Ahora: sin señal de lanzamiento = fallo -> "retry".
-			print("[AutoDungeonStart] Sin lanzamiento tras START, reintentando")
+				print("[AutoDungeonStart] Sin lanzamiento tras START, reintentando")
 				return false
 			end
 			local level, occupied = scan()
@@ -937,12 +937,12 @@ local CONFIG = {
 	CARRY_WAIT_TIMEOUT = 10,   -- segundos esperando aceptacion antes de
 	-- reintentar la solicitud de carry
 	CARRY_RETRY_DELAY = 3,      -- segundos minimos entre envios de request
-	-- Reset Character (al morir el SheriffRex)
-	TOYREX_NAME = "SheriffRex",     -- nombre del NPC que dispara el reset
-	TOYREX_SCAN_INTERVAL = 4,     -- cada cuantos segundos se busca el SheriffRex
-	TOYREX_RESET_DELAY = 5,       -- segundos tras la muerte del SheriffRex antes
-	-- de hacer reset del personaje (BreakJoints)
-	TOYREX_RESET_COOLDOWN = 6,   -- segundos de cooldown tras el reset
+	-- Reset Character (al limpiar la wave 6 del mapa Neon)
+	RESET_THEME = "Neon",      -- tema/minimapa cuya wave dispara el reset
+	RESET_WAVE = 6,           -- numero de wave que dispara el reset
+	RESET_DELAY = 5,          -- segundos tras limpiar la wave antes de hacer
+	-- reset del personaje (BreakJoints)
+	RESET_COOLDOWN = 1,     -- segundos de cooldown tras el reset
 	-- para evitar el anti-cheat
 	-- Limpieza de builds (Area1Build/2/3 de cada minimapa)
 	BUILD_DELETE_INTERVAL = 0.25, -- segundos entre eliminaciones de carpetas
@@ -1955,89 +1955,93 @@ local function updateNest(hrpPos, now)
 	return nestState.activeNest
 end
 
--- ==================== Reset Character al matar SheriffRex ====================
--- FUNCIONA IGUAL QUE EL NEST (patron de escaneo periodico):
---  1. Cada TOYREX_SCAN_INTERVAL (4) segundos se busca en el workspace un
---     Model llamado "SheriffRex" que tenga un Humanoid con vida > 0.
---  2. Una vez detectado, se monitoriza su vida en cada tick.
---  3. Cuando su vida llega a 0, se espera TOYREX_RESET_DELAY (5) segundos
---     y se ejecuta el RESET CHARACTER (BreakJoints), seguido de un cooldown
---     de TOYREX_RESET_COOLDOWN (6) segundos para evitar el anti-cheat.
---     Tras el cooldown se vuelve a monitorizar (puede haber mas SheriffRex).
--- NOTA: solo corre en la dungeon (en el main no hay SheriffRex).
--- Toggle de la GUI: controla el reset automatico al morir el SheriffRex
--- (activado por defecto; se puede desactivar desde el panel "Auto Reset")
+-- ==================== Reset Character al limpiar la wave 6 de Neon ====================
+-- FUNCIONA POR EVENTOS (ya NO escanea el SheriffRex): el servidor avisa
+-- al cliente por ReplicatedStorage.DungeonRemote (mismo canal que usa
+-- DungeonClient para el HUD):
+--  - {t = "wave", theme = <mapa>, wave = <N>, total = ..., left = ...}
+--    -> empieza una nueva wave (guarda el tema y numero actuales)
+--  - {t = "break"} -> la wave quedo LIMPIA (todos los NPCs muertos)
+-- FLUJO:
+--  1. Con cada evento "wave" se actualiza el tema/numero de wave actual.
+--  2. Si el tema es RESET_THEME ("Neon") y la wave es RESET_WAVE (6),
+--     el reset queda ARMADO: espera a que esa ronda 6 se limpie.
+--  3. Al llegar el evento "break" con el reset armado (ronda 6 de Neon
+--     limpia), se espera RESET_DELAY (5) segundos y se ejecuta el RESET
+--     CHARACTER (BreakJoints), seguido de un cooldown de
+--     RESET_COOLDOWN (1) segundos para evitar el anti-cheat.
+--  4. Cualquier "wave" posterior re-evalua el armado (el reset solo se
+--     dispara una vez por la wave 6 de Neon).
+-- NOTA: solo corre en la dungeon (en el main no hay waves).
+-- Toggle de la GUI: controla el reset automatico (activado por defecto;
+-- se puede desactivar desde el panel "Auto Reset")
 local autoResetEnabled = true
 
-local toyrexState = {
-	target = nil,     -- Model del SheriffRex detectado (nil = no detectado aun)
-	lastScan = 0,     -- timestamp del ultimo escaneo
+local resetState = {
+	theme = nil,   -- tema del mapa de la wave actual (data.theme del evento "wave")
+	wave = nil,    -- numero de la wave actual (data.wave del evento "wave")
+	armed = false, -- true cuando la wave 6 de Neon esta activa y el reset
+	                -- espera a que esa ronda se limpie
 }
 
--- Busca en todo el workspace un Model con el nombre del SheriffRex que
--- tenga un Humanoid (a cualquier profundidad) con vida > 0.
-local function findToyRex()
-	for _, desc in ipairs(workspace:GetDescendants()) do
-		if desc:IsA("Model") and desc.Name == CONFIG.TOYREX_NAME then
-			local hum = desc:FindFirstChildOfClass("Humanoid", true)
-			if hum and hum.Health > 0 then
-				return desc
-			end
-		end
-	end
-	return nil
+-- La wave actual coincide con la wave de reset (comparacion del tema
+-- insensible a mayusculas)
+local function isResetWave(theme, wave)
+	return theme ~= nil and wave == CONFIG.RESET_WAVE
+		and string.lower(tostring(theme)) == string.lower(CONFIG.RESET_THEME)
 end
 
 task.spawn(function()
-	if inMainGame then return end -- el SheriffRex solo existe en la dungeon
+	if inMainGame then return end -- las waves solo existen en la dungeon
 
-	while true do
-		local now = os.clock()
-
-		-- Si el toggle esta apagado, no escanear ni monitorizar
-		if not autoResetEnabled then
-			toyrexState.target = nil
+	-- El remote puede replicar tarde al cliente: buscarlo con un poll
+	-- ligero en vez de WaitForChild bloqueante
+	local ReplicatedStorage = game:GetService("ReplicatedStorage")
+	local remote
+	while not remote do
+		remote = ReplicatedStorage:FindFirstChild("DungeonRemote")
+		if not remote then
 			task.wait(0.5)
-			continue
 		end
-
-		if not toyrexState.target then
-			-- Escaneo periodico (mismo patron que prompts y Nest)
-			if now - toyrexState.lastScan >= CONFIG.TOYREX_SCAN_INTERVAL then
-				toyrexState.lastScan = now
-				local model = findToyRex()
-				if model then
-					toyrexState.target = model
-					print("[NPCPath] SheriffRex detectado, monitorizando su vida...")
-				end
-			end
-		else
-			-- Monitorizar la vida del SheriffRex hasta que llegue a 0
-			local hum = toyrexState.target:FindFirstChildOfClass("Humanoid", true)
-			local dead = (not hum) or hum.Health <= 0 or toyrexState.target.Parent == nil
-			if dead then
-				print("[NPCPath] SheriffRex murio, reset del personaje en "
-					.. CONFIG.TOYREX_RESET_DELAY .. "s")
-				task.wait(CONFIG.TOYREX_RESET_DELAY)
-
-				-- RESET CHARACTER: mismo metodo que el boton de reset
-				-- (BreakJoints)
-				local char = LocalPlayer.Character
-				if char and char.Parent then
-					char:BreakJoints()
-				else
-					warn("[NPCPath] Reset omitido: sin personaje")
-				end
-
-				-- Cooldown de 6s para evitar el anti-cheat (igual que el
-				-- boton de reset); despues se vuelve a monitorizar
-				task.wait(CONFIG.TOYREX_RESET_COOLDOWN)
-				toyrexState.target = nil
-			end
-		end
-
-		task.wait(0.1)
 	end
+	print("[NPCPath] Reset por ronda conectado: wave " .. CONFIG.RESET_WAVE .. " de " .. CONFIG.RESET_THEME)
+
+	remote.OnClientEvent:Connect(function(data)
+		if type(data) ~= "table" or not autoResetEnabled then
+			return
+		end
+
+		if data.t == "wave" then
+			resetState.theme = data.theme
+			resetState.wave = data.wave
+			local armedNow = isResetWave(data.theme, data.wave)
+			if armedNow and not resetState.armed then
+				resetState.armed = true
+				print("[NPCPath] Wave " .. CONFIG.RESET_WAVE .. " de " .. tostring(data.theme) .. " activa: reset armado hasta limpiar la ronda")
+			elseif not armedNow then
+				resetState.armed = false
+			end
+		elseif data.t == "break" and resetState.armed then
+			-- Ronda 6 de Neon limpia (todos los NPCs muertos): reset
+			resetState.armed = false
+			print("[NPCPath] Ronda " .. CONFIG.RESET_WAVE .. " de " .. CONFIG.RESET_THEME .. " limpia, reset del personaje en "
+				.. CONFIG.RESET_DELAY .. "s")
+			task.wait(CONFIG.RESET_DELAY)
+
+			-- RESET CHARACTER: mismo metodo que el boton de reset
+			-- (BreakJoints)
+			local char = LocalPlayer.Character
+			if char and char.Parent then
+				char:BreakJoints()
+			else
+				warn("[NPCPath] Reset omitido: sin personaje")
+			end
+
+			-- Cooldown de 1s para evitar el anti-cheat; despues el
+			-- sistema sigue escuchando nuevas waves
+			task.wait(CONFIG.RESET_COOLDOWN)
+		end
+	end)
 end)
 
 -- ==================== Progresion de Areas ====================
