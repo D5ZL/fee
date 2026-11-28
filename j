@@ -3103,7 +3103,7 @@ end)
 --   Auto Pick Up  priorizar objetos de DungeonPickups
 --   Velocidad ... TextBox + OK para cambiar CONFIG.SPEED en vivo
 --   Auto Attack . forzar el Auto Attack de la topbar
---   Auto Reset .. reset del personaje al morir el SheriffRex
+--   Auto Reset .. reset del personaje al limpiar la wave 6 del mapa Neon
 --   Auto Carry .. lista de amigos para pedir carry
 -- NOTA: la colision ya no tiene toggle: es fija por mapa
 -- (MAIN = colision normal, DUNGEON = sin colision).
@@ -3613,7 +3613,7 @@ atkBtn.MouseButton1Click:Connect(function()
 	end
 end)
 
--- Auto Reset toggle (reset al morir el SheriffRex)
+-- Auto Reset toggle (reset al limpiar la wave 6 del mapa Neon)
 local resetRow = Instance.new("Frame")
 resetRow.Name = "ResetRow"
 resetRow.Size = UDim2.new(1, -20, 0, 28)
