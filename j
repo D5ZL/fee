@@ -848,9 +848,9 @@ local CONFIG = {
 	-- Reset Character (al limpiar la ronda 6 del mapa Neon)
 	RESET_MAP_NAME = "Neon",      -- nombre del mapa que dispara el reset
 	RESET_WAVE_NUMBER = 6,        -- ronda que al limpiarse dispara el reset
-	TOYREX_RESET_DELAY = 5,       -- segundos tras recibir la recompensa antes
+	RESET_DELAY = 1,       -- segundos tras recibir la recompensa antes
 	-- de hacer reset del personaje (BreakJoints)
-	TOYREX_RESET_COOLDOWN = 6,   -- segundos de cooldown tras el reset
+	RESET_COOLDOWN = 6,   -- segundos de cooldown tras el reset
 	-- para evitar el anti-cheat
 	-- Limpieza de builds (Area1Build/2/3 de cada minimapa)
 	BUILD_DELETE_INTERVAL = 0.25, -- segundos entre eliminaciones de carpetas
@@ -1872,9 +1872,9 @@ end
 --     CONFIG.RESET_WAVE_NUMBER (6), el sistema se ARMA a la espera del final.
 --  3. Al limpiar la ronda (ya no quedan mobs) el servidor envia la
 --     recompensa {t = "reward", ...}; al recibirla con el sistema armado
---     se espera TOYREX_RESET_DELAY (5) segundos y se ejecuta el RESET
+--     se espera RESET_DELAY (5) segundos y se ejecuta el RESET
 --     CHARACTER (BreakJoints), seguido de un cooldown de
---     TOYREX_RESET_COOLDOWN (6) segundos para evitar el anti-cheat.
+--     RESET_COOLDOWN (6) segundos para evitar el anti-cheat.
 -- NOTA: solo corre en la dungeon (en el main no hay rondas de dungeon).
 -- Toggle de la GUI: controla el reset automatico (activado por defecto;
 -- se puede desactivar desde el panel "Auto Reset")
@@ -1888,7 +1888,7 @@ local resetState = {
 -- Ejecuta el reset del personaje (mismo metodo que el boton de reset)
 local function doResetCharacter()
 	resetState.busy = true
-	task.wait(CONFIG.TOYREX_RESET_DELAY)
+	task.wait(CONFIG.RESET_DELAY)
 
 	local char = LocalPlayer.Character
 	if char and char.Parent then
@@ -1898,7 +1898,7 @@ local function doResetCharacter()
 	end
 
 	-- Cooldown de 6s para evitar el anti-cheat (igual que el boton de reset)
-	task.wait(CONFIG.TOYREX_RESET_COOLDOWN)
+	task.wait(CONFIG.RESET_COOLDOWN)
 	resetState.busy = false
 	resetState.armed = false
 end
@@ -1927,7 +1927,7 @@ if dungeonRemote and dungeonRemote:IsA("RemoteEvent") then
 			if autoResetEnabled then
 				print("[NPCPath] Recompensa recibida tras limpiar la ronda "
 					.. CONFIG.RESET_WAVE_NUMBER .. " de " .. CONFIG.RESET_MAP_NAME
-					.. ", reset del personaje en " .. CONFIG.TOYREX_RESET_DELAY .. "s")
+					.. ", reset del personaje en " .. CONFIG.RESET_DELAY .. "s")
 				task.spawn(doResetCharacter)
 			end
 		end
