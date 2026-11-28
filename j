@@ -509,7 +509,7 @@ local CONFIG = {
 	TOYREX_RESET_COOLDOWN = 6,   -- segundos de cooldown tras el reset
 	-- para evitar el anti-cheat
 	-- Limpieza de builds (Area1Build/2/3 de cada minimapa)
-	BUILD_DELETE_INTERVAL = 0.5, -- segundos entre eliminaciones de carpetas
+	BUILD_DELETE_INTERVAL = 0.25, -- segundos entre eliminaciones de carpetas
 	-- de build (una por tick: nunca de golpe,
 	-- para evitar picos de lag al destruir)
 }
@@ -1711,40 +1711,41 @@ local function sendCarryRequest(player)
 	return true
 end
 
--- ==================== Limpieza de builds (Area1Build/2/3 + ToyRoom) ====================
+-- ==================== Limpieza de builds (Area1Build/2/3 + Skyline + ToyRoom) ====================
 -- OBJETIVO: eliminar en el CLIENTE:
 --  - las carpetas Area1Build/Area2Build/Area3Build de cada minimapa de
 --    DungeonMap (City, Neon, Rainbow, Ice, Volcano, Electro, Mecha...)
+--  - la carpeta Skyline de cada minimapa (torres del fondo del mapa)
 --  - los 9 Models de decorado dentro de DungeonMap.ToyRoom (Window,
 --    ToyBox, Rug, FloorBooks, Door, Desk, Bookshelf, Blocks, Bed)
 -- Son decorado pesado que el auto path no necesita ver.
 --
--- ANTI-LAG: se borra UNA instancia por intervalo (BUILD_DELETE_INTERVAL),
--- nunca todas de golpe, para repartir el coste de eliminacion en el
--- tiempo (21 carpetas de build + 9 models de ToyRoom = 30 borrados,
--- ~15s con el intervalo por defecto). El escaneo se repite cada tick,
+-- ANTI-LAG: las carpetas de build se borran UNA por intervalo
+-- (BUILD_DELETE_INTERVAL) porque contienen cientos de descendientes;
+-- los 9 Models de ToyRoom se borran DE GOLPE (son unidades pequeñas,
+-- no cientos de cosas dentro). El escaneo se repite cada tick,
 -- asi tambien captura instancias que replican tarde al cliente
 -- (minimapas/ToyRoom que aparecen durante la partida) sin necesitar
 -- conexiones DescendantAdded.
 -- NOTA: al ser un LocalScript la eliminacion es SOLO local (el servidor
 -- y otros jugadores siguen viendo los builds); su proposito es aliviar
 -- el renderizado/memoria del propio cliente.
--- NOTA: no se elimina el Model ToyRoom completo de golpe: solo sus 9
--- Models hijos, respetando el ritmo de un borrado por intervalo.
-local BUILD_FOLDER_NAMES = {"Area1Build", "Area2Build", "Area3Build"}
+local BUILD_FOLDER_NAMES = {"Area1Build", "Area2Build", "Area3Build", "Skyline"}
 
 -- Siguiente objetivo de limpieza. Orden de barrido:
---  1. Carpetas de build (Area1Build/2/3) de cualquier minimapa
+--  1. Carpetas de build y Skyline (Area1Build/2/3, Skyline) de cualquier
+--     minimapa
 --  2. Models "Building" dentro de City.Divider_Gate1/Divider_Gate2
 --  3. Parts "DividerBlock" dentro de los Divider_Gate1/2 de los DEMAS
 --     minimapas (Neon, Rainbow, Ice, Volcano, Electro, Mecha...)
---  4. Models de decorado dentro de DungeonMap.ToyRoom
+-- (Los Models de ToyRoom NO se gestionan aqui: se borran todos de golpe
+-- en el bucle principal, ver mas abajo.)
 -- Devuelve nil cuando ya no queda nada por eliminar.
 local function findNextCleanupTarget()
 	local dm = workspace:FindFirstChild("DungeonMap")
 	if not dm then return nil end
 
-	-- 1. Carpetas de build de cualquier minimapa
+	-- 1. Carpetas de build y Skyline de cualquier minimapa
 	for _, map in ipairs(dm:GetChildren()) do
 		if map:IsA("Folder") then
 			for _, name in ipairs(BUILD_FOLDER_NAMES) do
@@ -1787,15 +1788,31 @@ local function findNextCleanupTarget()
 		end
 	end
 
-	-- 4. Models de decorado dentro de ToyRoom (uno por uno)
+	return nil
+end
+
+-- Borrado de golpe de los Models de ToyRoom: se eliminan TODOS sus Models
+-- hijos en un mismo tick (son 9 unidades pequenas, no carpetas con cientos
+-- de descendientes, no hace falta repartirlos en el tiempo).
+-- NOTA: se llama desde el bucle principal cuando ya no queda nada del barrido
+-- por intervalos; como el bucle sigue corriendo, tambien captura un ToyRoom
+-- que replique tarde al cliente.
+local function purgeToyRoom()
+	local dm = workspace:FindFirstChild("DungeonMap")
+	if not dm then return end
 	local toyRoom = dm:FindFirstChild("ToyRoom")
-	if toyRoom then
-		for _, child in ipairs(toyRoom:GetChildren()) do
-			if child:IsA("Model") then return child end
+	if not toyRoom then return end
+
+	local removed = 0
+	for _, child in ipairs(toyRoom:GetChildren()) do
+		if child:IsA("Model") then
+			child.Parent = nil
+			removed = removed + 1
 		end
 	end
-
-	return nil
+	if removed > 0 then
+		print("[NPCPath] Eliminando ToyRoom de golpe: " .. removed .. " models")
+	end
 end
 
 task.spawn(function()
@@ -1805,6 +1822,76 @@ task.spawn(function()
 		local target = findNextCleanupTarget()
 		if target then
 			print("[NPCPath] Eliminando decorado local: " .. target:GetFullName())
+			target.Parent = nil
+		else
+			-- Nada pendiente del barrido por intervalos: purgar ToyRoom de golpe
+			purgeToyRoom()
+		end
+	end
+end)
+
+-- ==================== Limpieza de decorado del juego MAIN ====================
+-- OBJETIVO: eliminar en el CLIENTE el decorado pesado del mapa principal:
+--  - dentro de workspace.MAP: barn, dummies, eagle islands, easter_park,
+--    low poly rocks, normal trees, stairs, water y western
+--  - hijos directos del Workspace: DinoPackPodiums, SkyDragonPodium y
+--    ChickenEvent
+-- Igual que la limpieza de la dungeon: un borrado por intervalo
+-- (BUILD_DELETE_INTERVAL) porque son carpetas con muchos descendientes,
+-- y el escaneo se repite cada tick para capturar instancias que repliquen
+-- tarde al cliente. Al ser un LocalScript la eliminacion es SOLO local
+-- (el servidor y otros jugadores siguen viendo todo); su proposito es
+-- aliviar el renderizado/memoria del propio cliente.
+local MAIN_MAP_FOLDER_NAMES = {
+	"barn",
+	"dummies",
+	"eagle islands",
+	"easter_park",
+	"low poly rocks",
+	"normal trees",
+	"stairs",
+	"water",
+	"western",
+}
+local MAIN_WORKSPACE_NAMES = {
+	"DinoPackPodiums",
+	"SkyDragonPodium",
+	"ChickenEvent",
+}
+
+-- Siguiente objetivo de limpieza del MAIN. Devuelve nil cuando no queda nada.
+local function findNextMainCleanupTarget()
+	-- 1. Carpetas dentro de workspace.MAP (barn, dummies, eagle islands...)
+	local map = workspace:FindFirstChild("MAP")
+	if map then
+		for _, name in ipairs(MAIN_MAP_FOLDER_NAMES) do
+			for _, child in ipairs(map:GetChildren()) do
+				if string.lower(child.Name) == name then
+					return child
+				end
+			end
+		end
+	end
+
+	-- 2. Hijos directos del Workspace (DinoPackPodiums, SkyDragonPodium,
+	-- ChickenEvent)
+	for _, name in ipairs(MAIN_WORKSPACE_NAMES) do
+		local inst = workspace:FindFirstChild(name)
+		if inst then
+			return inst
+		end
+	end
+
+	return nil
+end
+
+task.spawn(function()
+	if not inMainGame then return end -- solo hay decorado de MAIN que limpiar
+	while true do
+		task.wait(CONFIG.BUILD_DELETE_INTERVAL)
+		local target = findNextMainCleanupTarget()
+		if target then
+			print("[NPCPath] Eliminando decorado del MAIN: " .. target:GetFullName())
 			target.Parent = nil
 		end
 	end
