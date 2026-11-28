@@ -94,6 +94,114 @@ end
 print("[NPCPath] Juego detectado: "
 	.. (inMainGame and "MAIN (AutoDungeonStart activo, resto desactivado)" or "DUNGEON (NPCPath activo)"))
 
+-- ==================== Whitelist de amigos ====================
+-- Jugadores de confianza. Reglas en todo el sistema:
+--  - DUNGEON: NO activan el modo discreto (solo la compania NO
+--    whitelist es considerada hostil)
+--  - MAIN (AutoPad): NO son hostiles (no se les retrocede, no
+--    bloquean el pad, no generan niveles de amenaza)
+--  - CARRY: sus solicitudes de carry se auto-aceptan, y cuando se
+--    detecta uno en el main se le envia carry para entrar JUNTOS a
+--    la dungeon (ver el watcher de la seccion AutoDungeonStart)
+local WHITELIST = {
+	[3769041109] = true,
+	[11970258853] = true,
+	[2373941702] = true,
+	[2702397187] = true,
+	[2955321648] = true,
+}
+
+local function isWhitelistedPlayer(player)
+	return player ~= nil and WHITELIST[player.UserId] == true
+end
+
+-- Primer amigo whitelist presente en el servidor (excluyendome)
+local function findWhitelistFriend()
+	for _, other in Players:GetPlayers() do
+		if other ~= LocalPlayer and WHITELIST[other.UserId] then
+			return other
+		end
+	end
+	return nil
+end
+
+-- Hay compania NO whitelist (hostil): solo ellos activan el modo discreto
+local function hasNonWhitelistCompany()
+	for _, other in Players:GetPlayers() do
+		if other ~= LocalPlayer and not WHITELIST[other.UserId] then
+			return true
+		end
+	end
+	return false
+end
+
+-- Todos los amigos whitelist presentes en el servidor (excluyendome).
+-- Usado por la coordinacion 2-4 jugadores: cada carrier lleva a un
+-- pasajero y el AutoPad lanza al grupo completo junto.
+local function findWhitelistFriends()
+	local list = {}
+	for _, other in Players:GetPlayers() do
+		if other ~= LocalPlayer and WHITELIST[other.UserId] then
+			table.insert(list, other)
+		end
+	end
+	return list
+end
+
+-- Jugador NO whitelist que viaja como PASAJERO de un amigo whitelist
+-- (esta sentado y algun amigo whitelist tiene el hijo "Seat" en su
+-- personaje). Estos pasajeros NO son hostiles: acompanan al grupo y no
+-- deben activar la retirada del AutoPad ni marcar el pad como ocupado.
+local function isPassengerOfWhitelist(player)
+	if player == nil or isWhitelistedPlayer(player) then return false end
+	local char = player.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	if not hum or not hum.Sit then return false end
+	for _, other in Players:GetPlayers() do
+		if other ~= player and isWhitelistedPlayer(other) then
+			local frChar = other.Character
+			if frChar and frChar:FindFirstChild("Seat") then
+				return true
+			end
+		end
+	end
+	return false
+end
+
+-- Carry activo con el amigo (en cualquier direccion). Misma semantica
+-- que el juego: el CARRIER tiene un hijo "Seat" en su personaje y el
+-- CARRIED queda con Humanoid.Sit = true.
+--  - yo cargo al amigo: mi char tiene "Seat" y el amigo esta sentado
+--  - el amigo me carga: su char tiene "Seat" y yo estoy sentado
+local function isCarryLinked(friend)
+	local myChar = LocalPlayer.Character
+	local frChar = friend and friend.Character
+	if not (myChar and frChar) then return false end
+	local myHum = myChar:FindFirstChildOfClass("Humanoid")
+	local frHum = frChar:FindFirstChildOfClass("Humanoid")
+	if not (myHum and frHum) then return false end
+	if myChar:FindFirstChild("Seat") and frHum.Sit then return true end
+	if frChar:FindFirstChild("Seat") and myHum.Sit then return true end
+	return false
+end
+
+-- Estoy siendo cargado por un amigo whitelist (el amigo nos lleva a
+-- la dungeon con su propio AutoPad)
+local function isCarriedByWhitelistFriend()
+	local myChar = LocalPlayer.Character
+	if not myChar then return false end
+	local myHum = myChar:FindFirstChildOfClass("Humanoid")
+	if not myHum or not myHum.Sit then return false end
+	local friend = findWhitelistFriend()
+	if friend then
+		local frChar = friend.Character
+		if frChar and frChar:FindFirstChild("Seat") then
+			return true
+		end
+	end
+	return false
+end
+
 -- ==================== AutoDungeonStart (SOLO juego MAIN) ====================
 -- Fusion del antiguo script AutoDungeonStart dentro de NPCPath.
 -- Si estamos en el juego MAIN (inMainGame = true), esta seccion lleva al
@@ -153,6 +261,10 @@ local function runAutoDungeonStart()
 	local launched = false
 	local blockedSince = nil
 	local hopped = false
+	-- WHITELIST: pausa el AutoPad mientras se espera a un amigo
+	-- whitelist (cargando el juego o estableciendo el carry). La activa
+	-- el watcher de amigos whitelist de mas abajo.
+	local whitelistHold = false
 
 	local function getChar()
 		local char = LocalPlayer.Character
@@ -180,7 +292,12 @@ local function runAutoDungeonStart()
 		local maxLevel = NONE
 		local occupied = false
 		for _, other in Players:GetPlayers() do
-			if other ~= LocalPlayer then
+			-- WHITELIST: los amigos whitelist y sus PASAJEROS (jugadores
+			-- NO whitelist que viajan cargados por un amigo) NO son
+			-- hostiles: no generan niveles de amenaza, no marcan el pad
+			-- como ocupado y jamas se les retrocede
+			if other ~= LocalPlayer and not isWhitelistedPlayer(other)
+				and not isPassengerOfWhitelist(other) then
 				local char = other.Character
 				local hrp = char and char:FindFirstChild("HumanoidRootPart")
 				local t = track[other.UserId]
@@ -315,6 +432,8 @@ local function runAutoDungeonStart()
 		while os.clock() - t0 < timeout do
 			char, hrp, hum = getChar()
 			if not char then return "dead" end
+			-- WHITELIST: un amigo se unio a mitad del camino, pausar
+			if whitelistHold then return "hold" end
 			local level, occupied = scan()
 			updateBlocked(level, occupied)
 			if hopped then return "hopped" end
@@ -359,10 +478,149 @@ local function runAutoDungeonStart()
 		return true
 	end
 
+	-- ==================== Watcher de amigos whitelist (2-4 jugadores) ====================
+	-- En el juego MAIN chequea CADA SEGUNDO los amigos whitelist y
+	-- coordina la entrada conjunta a la dungeon (grupos de 2 a 4):
+	--  1. Emparejamiento: cada jugador del grupo lleva a un PASAJERO
+	--     (carry). Yo me emparejo con el primer amigo LIBRE (que no
+	--     carga ni es cargado); los amigos que ya van emparejados entre
+	--     si no me retienen.
+	--  2. Amigo sin personaje todavia (cargando el juego) -> pausar el
+	--     AutoPad hasta 20 segundos extra mientras le carga
+	--  3. Amigo con personaje listo -> enviarle request de carry (reintento
+	--     cada 3s); como el amigo tambien tiene el script, la auto-acepta
+	--  4. TIMEOUT de carry: si tras 20 segundos listos el carry no se
+	--     establece, renuncio a esa pareja y sigo solo (o con otro amigo)
+	--  5. Carry activo (en cualquier direccion) -> liberar la pausa: el
+	--     AutoPad nos lanza JUNTOS a la dungeon (los pasajeros NO
+	--     whitelist del grupo no activan la retirada del pad)
+	local wlFriendSeen = nil
+	local wlSeenAt = 0
+	local wlRequestAt = 0
+	local wlLoadedAt = 0
+	local wlGivenUp = {}
+
+	local function stepOffPad()
+		local char, hrp, hum = getChar()
+		if not char then return end
+		local rel = Vector3.new(hrp.Position.X - padCenter.X, 0, hrp.Position.Z - padCenter.Z)
+		local u
+		if rel.Magnitude > 0.1 then u = rel.Unit else u = Vector3.new(1, 0, 0) end
+		local away = padCenter + u * 35
+		hum:MoveTo(Vector3.new(away.X, floorY, away.Z))
+	end
+
+	task.spawn(function()
+		while true do
+			task.wait(1)
+			if autoPadEnabled then
+				local friends = findWhitelistFriends()
+				-- carry activo con cualquiera de ellos (en cualquier
+				-- direccion): liberar la pausa, vamos juntos
+				local linked = isCarriedByWhitelistFriend()
+				if not linked then
+					for _, fr in ipairs(friends) do
+						if isCarryLinked(fr) then
+							linked = true
+							break
+						end
+					end
+				end
+				if #friends == 0 then
+					-- sin amigos whitelist: liberar la pausa
+					wlFriendSeen = nil
+					whitelistHold = false
+				elseif linked then
+					-- carry activo: liberar la pausa (vamos juntos)
+					whitelistHold = false
+				else
+					-- Emparejamiento 2-4 jugadores: elegir el primer amigo
+					-- LIBRE (que no carga ni esta siendo cargado) y al que
+					-- no hayamos renunciado por timeout de carry
+					local pair = nil
+					for _, fr in ipairs(friends) do
+						local frChar = fr.Character
+						local frHum = frChar and frChar:FindFirstChildOfClass("Humanoid")
+						local carrying = frChar ~= nil and frChar:FindFirstChild("Seat") ~= nil
+						local carried = frHum ~= nil and frHum.Sit
+						if not carrying and not carried and not wlGivenUp[fr.UserId] then
+							pair = fr
+							break
+						end
+					end
+					if not pair then
+						-- todos los amigos ya estan emparejados entre si (o
+						-- renunciamos a ellos): no esperar mas
+						wlFriendSeen = nil
+						whitelistHold = false
+					else
+						if wlFriendSeen ~= pair then
+							wlFriendSeen = pair
+							wlSeenAt = os.clock()
+							wlRequestAt = 0
+							wlLoadedAt = 0
+							print("[AutoDungeonStart] Amigo whitelist detectado: " .. pair.Name)
+						end
+						local frChar = pair.Character
+						local frHrp = frChar and frChar:FindFirstChild("HumanoidRootPart")
+						local frHum = frChar and frChar:FindFirstChildOfClass("Humanoid")
+						local loaded = frHrp ~= nil and frHum ~= nil and frHum.Health > 0
+						if loaded then
+							if wlLoadedAt == 0 then
+								wlLoadedAt = os.clock()
+							end
+							-- TIMEOUT: si tras 20s listos el carry no se establece,
+							-- renunciar a esta pareja y seguir (solo o con otro
+							-- amigo libre)
+							if os.clock() - wlLoadedAt >= 20 then
+								print("[AutoDungeonStart] Timeout de carry con " .. pair.Name .. ", renunciando")
+								wlGivenUp[pair.UserId] = true
+								wlFriendSeen = nil
+								whitelistHold = false
+							else
+								-- amigo listo: pedirle carry (reintento cada 3s)
+								whitelistHold = true
+								if os.clock() - wlRequestAt >= 3 then
+									local events = ReplicatedStorage:FindFirstChild("Events")
+									local ev = events and events:FindFirstChild("CarryEvent")
+									if ev then
+										ev:FireServer(pair, "request_carry")
+										wlRequestAt = os.clock()
+										print("[AutoDungeonStart] Carry enviado a " .. pair.Name)
+									end
+								end
+							end
+						else
+							-- amigo cargando el juego: esperar hasta 20s extra
+							whitelistHold = (os.clock() - wlSeenAt) < 20
+						end
+						-- si estoy dentro del pad, salir para no lanzarme solo
+						if whitelistHold then
+							local char, hrp, hum = getChar()
+							if char and (guiVisible() or insidePad(hrp.Position)) then
+								print("[AutoDungeonStart] Saliendo del pad para esperar al amigo whitelist")
+								stepOffPad()
+							end
+						end
+					end
+				end
+			else
+				whitelistHold = false
+			end
+		end
+	end)
+
 	local function attempt()
 		-- Fase 0: esperar a que el pad esté libre y sin peligro
 		while true do
 			if not autoPadEnabled then return "disabled" end
+			-- WHITELIST: pausa mientras esperamos a un amigo whitelist o
+			-- mientras un amigo whitelist nos lleva cargados (el nos lleva
+			-- a la dungeon con su propio AutoPad)
+			while whitelistHold or isCarriedByWhitelistFriend() do
+				if not autoPadEnabled then return "disabled" end
+				task.wait(0.5)
+			end
 			local char, hrp, hum = getChar()
 			if not char then return "dead" end
 			local level, occupied = scan()
@@ -399,6 +657,8 @@ local function runAutoDungeonStart()
 		local t0 = os.clock()
 		while os.clock() - t0 < 15 do
 			if not autoPadEnabled then return "disabled" end
+			-- WHITELIST: un amigo se unio mientras entrabamos al pad
+			if whitelistHold then return "hold" end
 			if guiVisible() then break end
 			char, hrp, hum = getChar()
 			if not char then return "dead" end
@@ -428,6 +688,15 @@ local function runAutoDungeonStart()
 		end
 
 		-- Fase 3: START y vigilar el cooldown de lanzamiento
+		-- WHITELIST: no lanzarse solo si un amigo acaba de unirse
+		while whitelistHold do
+			if not autoPadEnabled then return "disabled" end
+			task.wait(0.5)
+		end
+		if not guiVisible() then
+			-- el watcher nos saco del pad mientras esperabamos al amigo
+			return "retry"
+		end
 		remote:FireServer("start")
 		print("[AutoDungeonStart] START enviado, vigilando lanzamiento...")
 		if guardLaunch() then
@@ -602,8 +871,9 @@ local enabled = not inMainGame
 local autoAttackEnabled = not inMainGame
 
 -- ==================== Deteccion de companeros de dungeon ====================
--- PRIMER chequeo antes de activar el autofarm: si hay OTRO jugador en la
--- dungeon (ademas del nuestro), el sistema entra en MODO DISCRETO:
+-- PRIMER chequeo antes de activar el autofarm: si hay OTRO jugador NO
+-- whitelist en la dungeon, el sistema entra en MODO DISCRETO (los
+-- amigos de la whitelist NO cuentan como compania hostil):
 --  - NO flota: se mueve caminando con Humanoid:MoveTo (como AutoPad) y
 --    con colision normal, en vez de BodyVelocity + no-colision
 --  - NO auto apuntado: el auto skill no castea a los NPCs
@@ -615,11 +885,13 @@ local autoAttackEnabled = not inMainGame
 -- discreto) para conmutar en caliente si alguien entra o sale.
 local discreetMode = false
 if not inMainGame then
-	discreetMode = #Players:GetPlayers() > 1
+	-- WHITELIST: los amigos whitelist NO activan el modo discreto;
+	-- solo lo activa la compania NO whitelist (jugadores hostiles)
+	discreetMode = hasNonWhitelistCompany()
 	if discreetMode then
-		print("[NPCPath] Companeros detectados en la dungeon: MODO DISCRETO (caminando, sin auto skill)")
+		print("[NPCPath] Companeros NO whitelist en la dungeon: MODO DISCRETO (caminando, sin auto skill)")
 	else
-		print("[NPCPath] Dungeon sin companeros: modo normal (flotando + auto skill)")
+		print("[NPCPath] Dungeon sin companeros hostiles: modo normal (flotando + auto skill)")
 	end
 end
 
@@ -833,7 +1105,8 @@ task.spawn(function()
 	while true do
 		task.wait(2)
 		if not inMainGame then
-			local hasCompany = #Players:GetPlayers() > 1
+			-- WHITELIST: solo la compania NO whitelist activa el modo discreto
+			local hasCompany = hasNonWhitelistCompany()
 			if hasCompany ~= discreetMode then
 				discreetMode = hasCompany
 				if discreetMode then
@@ -1820,6 +2093,32 @@ local function getCarryEvent()
 	if not events then return nil end
 	return events:FindFirstChild("CarryEvent")
 end
+
+-- ==================== Auto-aceptar carry de amigos whitelist ====================
+-- Si un jugador de la whitelist nos envia una solicitud de carry, se
+-- acepta automaticamente: FireServer(sender, "request_accepted"), lo
+-- mismo que hace el boton Accept del popup del juego. Como el amigo
+-- tambien tiene el script, ambos terminan entrando juntos a la dungeon
+-- (uno carga al otro y el AutoPad del carrier hace el lanzamiento).
+task.spawn(function()
+	-- CarryEvent puede replicar tarde: buscarlo sin bloquear
+	while true do
+		local ev = getCarryEvent()
+		if ev then
+			ev.OnClientEvent:Connect(function(data)
+				if type(data) == "table" and data.action == "request_carry" then
+					local sender = data.sender
+					if typeof(sender) == "Instance" and sender:IsA("Player") and isWhitelistedPlayer(sender) then
+						print("[NPCPath] Auto-aceptando carry de " .. sender.Name .. " (whitelist)")
+						ev:FireServer(sender, "request_accepted")
+					end
+				end
+			end)
+			break
+		end
+		task.wait(1)
+	end
+end)
 
 -- Parte raiz del personaje del amigo
 local function getFriendRoot(player)
