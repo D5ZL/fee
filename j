@@ -845,12 +845,12 @@ local CONFIG = {
 	CARRY_WAIT_TIMEOUT = 10,   -- segundos esperando aceptacion antes de
 	-- reintentar la solicitud de carry
 	CARRY_RETRY_DELAY = 3,      -- segundos minimos entre envios de request
-	-- Reset Character (al limpiar la ronda 6 del mapa Neon)
-	RESET_MAP_NAME = "Neon",      -- nombre del mapa que dispara el reset
-	RESET_WAVE_NUMBER = 6,        -- ronda que al limpiarse dispara el reset
-	RESET_DELAY = 1,       -- segundos tras recibir la recompensa antes
+	-- Reset Character (al morir el SheriffRex)
+	TOYREX_NAME = "SheriffRex",     -- nombre del NPC que dispara el reset
+	TOYREX_SCAN_INTERVAL = 4,     -- cada cuantos segundos se busca el SheriffRex
+	TOYREX_RESET_DELAY = 5,       -- segundos tras la muerte del SheriffRex antes
 	-- de hacer reset del personaje (BreakJoints)
-	RESET_COOLDOWN = 6,   -- segundos de cooldown tras el reset
+	TOYREX_RESET_COOLDOWN = 6,   -- segundos de cooldown tras el reset
 	-- para evitar el anti-cheat
 	-- Limpieza de builds (Area1Build/2/3 de cada minimapa)
 	BUILD_DELETE_INTERVAL = 0.25, -- segundos entre eliminaciones de carpetas
@@ -1863,78 +1863,90 @@ local function updateNest(hrpPos, now)
 	return nestState.activeNest
 end
 
--- ==================== Reset Character al limpiar la ronda 6 de Neon ====================
--- FUNCIONA ESCUCHANDO AL DUNGEONREMOTE (el mismo RemoteEvent que alimenta
--- la WaveBar de la GUI del dungeon):
---  1. El servidor envia {t = "wave", theme = ..., wave = N, ...} cada vez
---     que EMPIEZA una ronda.
---  2. Cuando llega una ronda cuyo tema contiene "Neon" y cuyo numero es
---     CONFIG.RESET_WAVE_NUMBER (6), el sistema se ARMA a la espera del final.
---  3. Al limpiar la ronda (ya no quedan mobs) el servidor envia la
---     recompensa {t = "reward", ...}; al recibirla con el sistema armado
---     se espera RESET_DELAY (5) segundos y se ejecuta el RESET
---     CHARACTER (BreakJoints), seguido de un cooldown de
---     RESET_COOLDOWN (6) segundos para evitar el anti-cheat.
--- NOTA: solo corre en la dungeon (en el main no hay rondas de dungeon).
--- Toggle de la GUI: controla el reset automatico (activado por defecto;
--- se puede desactivar desde el panel "Auto Reset")
+-- ==================== Reset Character al matar SheriffRex ====================
+-- FUNCIONA IGUAL QUE EL NEST (patron de escaneo periodico):
+--  1. Cada TOYREX_SCAN_INTERVAL (4) segundos se busca en el workspace un
+--     Model llamado "SheriffRex" que tenga un Humanoid con vida > 0.
+--  2. Una vez detectado, se monitoriza su vida en cada tick.
+--  3. Cuando su vida llega a 0, se espera TOYREX_RESET_DELAY (5) segundos
+--     y se ejecuta el RESET CHARACTER (BreakJoints), seguido de un cooldown
+--     de TOYREX_RESET_COOLDOWN (6) segundos para evitar el anti-cheat.
+--     Tras el cooldown se vuelve a monitorizar (puede haber mas SheriffRex).
+-- NOTA: solo corre en la dungeon (en el main no hay SheriffRex).
+-- Toggle de la GUI: controla el reset automatico al morir el SheriffRex
+-- (activado por defecto; se puede desactivar desde el panel "Auto Reset")
 local autoResetEnabled = true
 
-local resetState = {
-	armed = false,   -- true mientras la ronda 6 de Neon esta en curso
-	busy = false,    -- true mientras se ejecuta el reset + cooldown
+local toyrexState = {
+	target = nil,     -- Model del SheriffRex detectado (nil = no detectado aun)
+	lastScan = 0,     -- timestamp del ultimo escaneo
 }
 
--- Ejecuta el reset del personaje (mismo metodo que el boton de reset)
-local function doResetCharacter()
-	resetState.busy = true
-	task.wait(CONFIG.RESET_DELAY)
-
-	local char = LocalPlayer.Character
-	if char and char.Parent then
-		char:BreakJoints()
-	else
-		warn("[NPCPath] Reset omitido: sin personaje")
-	end
-
-	-- Cooldown de 6s para evitar el anti-cheat (igual que el boton de reset)
-	task.wait(CONFIG.RESET_COOLDOWN)
-	resetState.busy = false
-	resetState.armed = false
-end
-
--- Escucha los mensajes del dungeon (los mismos que usa DungeonClient)
-local ReplicatedStorage = game:GetService("ReplicatedStorage")
-local dungeonRemote = ReplicatedStorage:FindFirstChild("DungeonRemote")
-if dungeonRemote and dungeonRemote:IsA("RemoteEvent") then
-	dungeonRemote.OnClientEvent:Connect(function(msg)
-		if inMainGame or typeof(msg) ~= "table" then return end
-
-		if msg.t == "wave" then
-			-- ¿Empieza la ronda 6 del mapa Neon?
-			local theme = string.lower(tostring(msg.theme or ""))
-			local mapName = string.lower(CONFIG.RESET_MAP_NAME)
-			if string.find(theme, mapName, 1, true)
-				and msg.wave == CONFIG.RESET_WAVE_NUMBER then
-				if autoResetEnabled and not resetState.busy then
-					resetState.armed = true
-					print("[NPCPath] Ronda " .. msg.wave .. " de " .. tostring(msg.theme)
-						.. " detectada: reset al recibir la recompensa")
-				end
-			end
-		elseif msg.t == "reward" and resetState.armed and not resetState.busy then
-			-- Ronda limpiada y recompensa recibida: reset del personaje
-			if autoResetEnabled then
-				print("[NPCPath] Recompensa recibida tras limpiar la ronda "
-					.. CONFIG.RESET_WAVE_NUMBER .. " de " .. CONFIG.RESET_MAP_NAME
-					.. ", reset del personaje en " .. CONFIG.RESET_DELAY .. "s")
-				task.spawn(doResetCharacter)
+-- Busca en todo el workspace un Model con el nombre del SheriffRex que
+-- tenga un Humanoid (a cualquier profundidad) con vida > 0.
+local function findToyRex()
+	for _, desc in ipairs(workspace:GetDescendants()) do
+		if desc:IsA("Model") and desc.Name == CONFIG.TOYREX_NAME then
+			local hum = desc:FindFirstChildOfClass("Humanoid", true)
+			if hum and hum.Health > 0 then
+				return desc
 			end
 		end
-	end)
-else
-	warn("[NPCPath] DungeonRemote no encontrado: reset por ronda desactivado")
+	end
+	return nil
 end
+
+task.spawn(function()
+	if inMainGame then return end -- el SheriffRex solo existe en la dungeon
+
+	while true do
+		local now = os.clock()
+
+		-- Si el toggle esta apagado, no escanear ni monitorizar
+		if not autoResetEnabled then
+			toyrexState.target = nil
+			task.wait(0.5)
+			continue
+		end
+
+		if not toyrexState.target then
+			-- Escaneo periodico (mismo patron que prompts y Nest)
+			if now - toyrexState.lastScan >= CONFIG.TOYREX_SCAN_INTERVAL then
+				toyrexState.lastScan = now
+				local model = findToyRex()
+				if model then
+					toyrexState.target = model
+					print("[NPCPath] SheriffRex detectado, monitorizando su vida...")
+				end
+			end
+		else
+			-- Monitorizar la vida del SheriffRex hasta que llegue a 0
+			local hum = toyrexState.target:FindFirstChildOfClass("Humanoid", true)
+			local dead = (not hum) or hum.Health <= 0 or toyrexState.target.Parent == nil
+			if dead then
+				print("[NPCPath] SheriffRex murio, reset del personaje en "
+					.. CONFIG.TOYREX_RESET_DELAY .. "s")
+				task.wait(CONFIG.TOYREX_RESET_DELAY)
+
+				-- RESET CHARACTER: mismo metodo que el boton de reset
+				-- (BreakJoints)
+				local char = LocalPlayer.Character
+				if char and char.Parent then
+					char:BreakJoints()
+				else
+					warn("[NPCPath] Reset omitido: sin personaje")
+				end
+
+				-- Cooldown de 6s para evitar el anti-cheat (igual que el
+				-- boton de reset); despues se vuelve a monitorizar
+				task.wait(CONFIG.TOYREX_RESET_COOLDOWN)
+				toyrexState.target = nil
+			end
+		end
+
+		task.wait(0.1)
+	end
+end)
 
 -- ==================== Progresion de Areas ====================
 -- COMO FUNCIONA EL EVENTO DEL DUNGEON (supuesto del script):
@@ -2995,7 +3007,7 @@ end)
 --   Auto Pick Up  priorizar objetos de DungeonPickups
 --   Velocidad ... TextBox + OK para cambiar CONFIG.SPEED en vivo
 --   Auto Attack . forzar el Auto Attack de la topbar
---   Auto Reset .. reset al limpiar la ronda 6 del mapa Neon
+--   Auto Reset .. reset del personaje al morir el SheriffRex
 --   Auto Carry .. lista de amigos para pedir carry
 -- NOTA: la colision ya no tiene toggle: es fija por mapa
 -- (MAIN = colision normal, DUNGEON = sin colision).
@@ -3505,7 +3517,7 @@ atkBtn.MouseButton1Click:Connect(function()
 	end
 end)
 
--- Auto Reset toggle (reset al limpiar la ronda 6 de Neon)
+-- Auto Reset toggle (reset al morir el SheriffRex)
 local resetRow = Instance.new("Frame")
 resetRow.Name = "ResetRow"
 resetRow.Size = UDim2.new(1, -20, 0, 28)
