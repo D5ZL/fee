@@ -106,9 +106,9 @@ print("[NPCPath] Juego detectado: "
 local WHITELIST = {
 	[3769041109] = true,
 	[11970258853] = true,
-	[2373941702] = true,
+	[5513010056] = true,
 	[2702397187] = true,
-	[2955321648] = true,
+	[3507490522] = true,
 }
 
 local function isWhitelistedPlayer(player)
