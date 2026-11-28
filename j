@@ -48,6 +48,10 @@
  - Anti-Lag ............ anti-AFK (evita el kick de idle) +
                           optimizacion grafica del cliente (sombras,
                           niebla, efectos, particulas, decals...)
+ - Deteccion companeros  PRIMER chequeo antes de activar el autofarm:
+                          si hay OTRO jugador en la dungeon, modo discreto:
+                          camina (MoveTo, como AutoPad) en vez de flotar,
+                          con colision normal y sin auto apuntado
 
 	NOTA PARA ANALISIS: todo comentario con "NOTA:" explica una decision de
 	diseno no obvia (por que se hace asi y no de otra forma).
@@ -597,6 +601,28 @@ local CONFIG = {
 local enabled = not inMainGame
 local autoAttackEnabled = not inMainGame
 
+-- ==================== Deteccion de companeros de dungeon ====================
+-- PRIMER chequeo antes de activar el autofarm: si hay OTRO jugador en la
+-- dungeon (ademas del nuestro), el sistema entra en MODO DISCRETO:
+--  - NO flota: se mueve caminando con Humanoid:MoveTo (como AutoPad) y
+--    con colision normal, en vez de BodyVelocity + no-colision
+--  - NO auto apuntado: el auto skill no castea a los NPCs
+--  - El dodge NO hace hover (solo retarget a un NPC seguro, caminando)
+-- Si estamos solos, se restaura el comportamiento normal (flotar + skill).
+-- NOTA: la deteccion es por lista de jugadores del servidor: en la
+-- dungeon, todos los jugadores del servidor estan en la misma dungeon.
+-- NOTA: se re-chequea cada 2s (watcher en la seccion de Movimiento
+-- discreto) para conmutar en caliente si alguien entra o sale.
+local discreetMode = false
+if not inMainGame then
+	discreetMode = #Players:GetPlayers() > 1
+	if discreetMode then
+		print("[NPCPath] Companeros detectados en la dungeon: MODO DISCRETO (caminando, sin auto skill)")
+	else
+		print("[NPCPath] Dungeon sin companeros: modo normal (flotando + auto skill)")
+	end
+end
+
 -- ==================== Colision ====================
 -- Quita la colision TOTAL del jugador con el workspace:
 -- fuerza CanCollide = false en todas las partes del personaje
@@ -628,7 +654,9 @@ local function applyNoCollision(char)
 end
 
 RunService.Heartbeat:Connect(function()
-	if collisionEnabled then
+	-- MODO DISCRETO: con companeros en la dungeon se restaura la colision
+	-- normal (el jugador camina de verdad, no atraviesa paredes ni flota)
+	if collisionEnabled and not discreetMode then
 		local char = LocalPlayer.Character
 		if char then
 			applyNoCollision(char)
@@ -749,6 +777,16 @@ end
 -- BodyVelocity (lo que dejaria caer al jugador con la colision off),
 -- se mantiene con Velocity = 0 para que quede suspendido en el aire.
 local function freezeInPlace(hrp)
+	-- MODO DISCRETO: no se flota suspendido en el aire; simplemente
+	-- quedarse parado en el suelo donde este
+	if discreetMode then
+		destroyVelocity()
+		local hum = hrp.Parent and hrp.Parent:FindFirstChildOfClass("Humanoid")
+		if hum then
+			hum:MoveTo(hrp.Position)
+		end
+		return
+	end
 	local wasFrozen = freezeActive
 	local bv = ensureVelocity(hrp)
 	if not wasFrozen then
@@ -759,6 +797,58 @@ local function freezeInPlace(hrp)
 	freezeActive = true
 	bv.Velocity = Vector3.zero
 end
+
+-- ==================== Movimiento discreto (helpers + watcher) ====================
+-- moveToGoal/stopInPlace: abstraccion del movimiento que usa el main loop.
+--  - MODO NORMAL: BodyVelocity flotando en linea recta (como siempre)
+--  - MODO DISCRETO: Humanoid:MoveTo caminando (como AutoPad) y sin
+--    BodyVelocity (se destruye para no flotar)
+local function stopInPlace(hrp, humanoid)
+	if discreetMode then
+		destroyVelocity()
+		humanoid:MoveTo(hrp.Position)
+	else
+		ensureVelocity(hrp).Velocity = Vector3.zero
+	end
+end
+
+local function moveToGoal(hrp, humanoid, goalPos)
+	if discreetMode then
+		destroyVelocity()
+		humanoid:MoveTo(goalPos)
+		return
+	end
+	local bv = ensureVelocity(hrp)
+	local direction = goalPos - hrp.Position
+	if direction.Magnitude > 0 then
+		bv.Velocity = direction.Unit * CONFIG.SPEED
+	else
+		bv.Velocity = Vector3.zero
+	end
+end
+
+-- Watcher de companeros: re-chequea cada 2s si sigue habiendo alguien mas
+-- en la dungeon y conmuta el modo discreto EN CALIENTE (sin reiniciar nada).
+task.spawn(function()
+	while true do
+		task.wait(2)
+		if not inMainGame then
+			local hasCompany = #Players:GetPlayers() > 1
+			if hasCompany ~= discreetMode then
+				discreetMode = hasCompany
+				if discreetMode then
+					-- Al entrar el modo discreto se destruye el BodyVelocity
+					-- para dejar de flotar de inmediato (el jugador cae al
+					-- suelo y empieza a caminar)
+					destroyVelocity()
+					print("[NPCPath] Un companero entro en la dungeon: MODO DISCRETO (caminando, sin auto skill)")
+				else
+					print("[NPCPath] Ya estamos solos en la dungeon: modo normal (flotando + auto skill)")
+				end
+			end
+		end
+	end
+end)
 
 -- ==================== NPC Helpers ====================
 -- Utilidades para trabajar con los NPCs de workspace.NPC.
@@ -939,7 +1029,8 @@ end
 -- las tools vuelven al Backpack al morir).
 task.spawn(function()
 	while true do
-		if autoSkillEnabled then
+		-- MODO DISCRETO: sin auto apuntado cuando hay companeros
+		if autoSkillEnabled and not discreetMode then
 			pcall(function()
 				local char = LocalPlayer.Character
 				if char and char.Parent then
@@ -1053,6 +1144,11 @@ end
 -- DODGE_DURATION segundos. El BodyVelocity del hover usa MaxForce 1e9 para
 -- dominar sobre el BodyVelocity del NPCPath mientras dura.
 local function startHoverDodge(attackerRoot)
+	-- MODO DISCRETO: no se flota encima del atacante (flotar delataria
+	-- el autofarm); solo se permite el retarget a un NPC seguro
+	if discreetMode then
+		return false
+	end
 	if dodgeState.hovering then
 		return false
 	end
@@ -1807,6 +1903,8 @@ local BUILD_FOLDER_NAMES = {"Area1Build", "Area2Build", "Area3Build", "Skyline"}
 --  1. Carpetas de build y Skyline (Area1Build/2/3, Skyline) de cualquier
 --     minimapa
 --  2. Models "Building" dentro de City.Divider_Gate1/Divider_Gate2
+--  2b. Hojas del Gate2 (LeafL/LeafR) y Parts "GapWall" dentro de
+--      City.Divider_Gate2
 --  3. Parts "DividerBlock" dentro de los Divider_Gate1/2 de los DEMAS
 --     minimapas (Neon, Rainbow, Ice, Volcano, Electro, Mecha...)
 -- (Los Models de ToyRoom NO se gestionan aqui: se borran todos de golpe
@@ -1836,6 +1934,28 @@ local function findNextCleanupTarget()
 					if child:IsA("Model") and child.Name == "Building" then
 						return child
 					end
+				end
+			end
+		end
+
+		-- 2b. Hojas del Gate2 (LeafL/LeafR) y GapWalls del Divider_Gate2 de
+		-- City: las hojas corredizas del porton y los muros grises que
+		-- cierran el hueco entre areas. Decorado/obstaculo que el auto path
+		-- no necesita ver.
+		local divider2 = city:FindFirstChild("Divider_Gate2")
+		if divider2 then
+			local gate2 = divider2:FindFirstChild("Gate2")
+			if gate2 then
+				for _, leafName in ipairs({"LeafL", "LeafR"}) do
+					local leaf = gate2:FindFirstChild(leafName)
+					if leaf then
+						return leaf
+					end
+				end
+			end
+			for _, child in ipairs(divider2:GetChildren()) do
+				if child:IsA("BasePart") and child.Name == "GapWall" then
+					return child
 				end
 			end
 		end
@@ -2263,14 +2383,10 @@ RunService.Heartbeat:Connect(function(dt)
 				promptTarget = nil
 				currentTarget = nil
 
-				local bv = ensureVelocity(hrp)
 				if bestDist <= CONFIG.ARRIVE_DISTANCE then
-					bv.Velocity = Vector3.zero
+					stopInPlace(hrp, humanoid)
 				else
-					local direction = bestPos - hrp.Position
-					if direction.Magnitude > 0 then
-						bv.Velocity = direction.Unit * CONFIG.SPEED
-					end
+					moveToGoal(hrp, humanoid, bestPos)
 				end
 				return
 			end
@@ -2284,17 +2400,16 @@ RunService.Heartbeat:Connect(function(dt)
 	-- NOTA: se usa ARRIVE_DISTANCE como tolerancia de llegada.
 	updateAreaFlow(hrp.Position, now)
 	if flowState.centerTarget then
-		local bv = ensureVelocity(hrp)
 		local direction = flowState.centerTarget - hrp.Position
 
 		if direction.Magnitude <= CONFIG.ARRIVE_DISTANCE then
 			-- Llego al centro del Bounds: se acabo este estado (solo una vez)
 			flowState.centerTarget = nil
-			bv.Velocity = Vector3.zero
+			stopInPlace(hrp, humanoid)
 		else
 			promptTarget = nil
 			currentTarget = nil
-			bv.Velocity = direction.Unit * CONFIG.SPEED
+			moveToGoal(hrp, humanoid, flowState.centerTarget)
 		end
 		return
 	end
@@ -2312,16 +2427,12 @@ RunService.Heartbeat:Connect(function(dt)
 			promptTarget = nil
 			currentTarget = activeNest
 
-			local bv = ensureVelocity(hrp)
 			local nestGoal = nestRoot.Position + Vector3.new(0, CONFIG.NEST_VERTICAL_OFFSET, 0)
 			local nestDist = (nestGoal - hrp.Position).Magnitude
 			if nestDist <= CONFIG.ARRIVE_DISTANCE then
-				bv.Velocity = Vector3.zero
+				stopInPlace(hrp, humanoid)
 			else
-				local direction = nestGoal - hrp.Position
-				if direction.Magnitude > 0 then
-					bv.Velocity = direction.Unit * CONFIG.SPEED
-				end
+				moveToGoal(hrp, humanoid, nestGoal)
 			end
 			return
 		end
@@ -2347,8 +2458,7 @@ RunService.Heartbeat:Connect(function(dt)
 
 		if dist <= math.min(promptTarget.MaxActivationDistance, CONFIG.PROMPT_ARRIVE_DISTANCE) then
 			-- Esta al alcance: quedarse quieto y activar el prompt
-			local bv = ensureVelocity(hrp)
-			bv.Velocity = Vector3.zero
+			stopInPlace(hrp, humanoid)
 
 			if not holdingPrompt then
 				holdingPrompt = true
@@ -2395,14 +2505,7 @@ RunService.Heartbeat:Connect(function(dt)
 		end
 
 		-- Moverse hacia el prompt
-		local direction = pos - hrp.Position
-		local bv = ensureVelocity(hrp)
-
-		if direction.Magnitude > 0 then
-			bv.Velocity = direction.Unit * CONFIG.SPEED
-		else
-			bv.Velocity = Vector3.zero
-		end
+		moveToGoal(hrp, humanoid, pos)
 		return
 	end
 
@@ -2500,19 +2603,11 @@ RunService.Heartbeat:Connect(function(dt)
 
 	if dist <= CONFIG.ARRIVE_DISTANCE then
 		-- Ya esta al lado del NPC: quedarse quieto mientras siga vivo
-		local bv = ensureVelocity(hrp)
-		bv.Velocity = Vector3.zero
+		stopInPlace(hrp, humanoid)
 		return
 	end
 
-	local direction = goalPos - hrp.Position
-	local bv = ensureVelocity(hrp)
-
-	if direction.Magnitude > 0 then
-		bv.Velocity = direction.Unit * CONFIG.SPEED
-	else
-		bv.Velocity = Vector3.zero
-	end
+	moveToGoal(hrp, humanoid, goalPos)
 end)
 
 -- ==================== GUI ====================
