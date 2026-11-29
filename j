@@ -1327,7 +1327,7 @@ end)
 -- NOTA: cooldown por intruso (INTRUDER_RESET_COOLDOWN): sin el, mientras
 -- el intruso siga por debajo del 10% se dispararia un reset cada segundo.
 local INTRUDER_HEALTH_THRESHOLD = 0.10
-local INTRUDER_RESET_COOLDOWN = 10
+local INTRUDER_RESET_COOLDOWN = 5
 local intruderResetAt = {} -- [UserId] = timestamp del ultimo reset
 
 local function resetLocalCharacter()
