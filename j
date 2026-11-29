@@ -918,12 +918,12 @@ local function runAutoDungeonStart()
 		print("[AutoDungeonStart] Fase 1: yendo al borde del pad")
 		local rel = Vector3.new(hrp.Position.X - padCenter.X, 0, hrp.Position.Z - padCenter.Z)
 		local u = rel.Magnitude > 0.001 and rel.Unit or Vector3.new(0, 0, -1)
-		-- NOTA: -1 al factor mete el punto UN STUD mas hacia el centro del
+		-- NOTA: -2 al factor mete el punto DOS STUDS mas hacia el centro del
 		-- pad. Antes el punto era el borde EXACTO, que segun la direccion de
 		-- approach cae rozando la esquina del rectangulo y provocaba bugs
-		-- (GUI que no aparece / join perdido). Con 1 stud de margen el
+		-- (GUI que no aparece / join perdido). Con 2 studs de margen el
 		-- personaje queda claramente dentro del pad.
-		local factor = 1 / math.max(math.abs(u.X) / halfX, math.abs(u.Z) / halfZ) - 1
+		local factor = 1 / math.max(math.abs(u.X) / halfX, math.abs(u.Z) / halfZ) - 2
 		local edge = padCenter + u * factor
 		local status = walkToMonitored(Vector3.new(edge.X, floorY, edge.Z))
 		print("[AutoDungeonStart] walkToMonitored (fase 1) -> " .. tostring(status))
