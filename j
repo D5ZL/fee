@@ -1086,7 +1086,7 @@ end)
 -- Constantes ajustables. La velocidad se puede cambiar en la GUI (TextBox + OK).
 -- NOTA: todas las distancias estan en studs.
 local CONFIG = {
-	SPEED = 400,                 -- velocidad de desplazamiento (studs/seg). Se aplica
+	SPEED = 200,                 -- velocidad de desplazamiento (studs/seg). Se aplica
 	-- como magnitud del Vector3 del BodyVelocity
 	ARRIVE_DISTANCE = 5,         -- distancia al objetivo a la que se considera
 	-- "llegado" y se detiene (velocity = 0)
