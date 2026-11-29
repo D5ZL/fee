@@ -1323,12 +1323,10 @@ end)
 -- en la dungeon. Si alguno cae por debajo del 10% de vida, se hace RESET
 -- del personaje local (muerte/respawn inmediato).
 -- NOTA: el reset solo se dispara si el jugador local esta VIVO (no tiene
--- sentido resetear un personaje muerto/respawneando).
--- NOTA: cooldown por intruso (INTRUDER_RESET_COOLDOWN): sin el, mientras
--- el intruso siga por debajo del 10% se dispararia un reset cada segundo.
+-- sentido resetear un personaje muerto/respawneando). Ese chequeo de
+-- vida propia YA actua como limite natural: tras un reset no hay
+-- personaje vivo hasta respawnear, asi que no hace falta cooldown.
 local INTRUDER_HEALTH_THRESHOLD = 0.10
-local INTRUDER_RESET_COOLDOWN = 5
-local intruderResetAt = {} -- [UserId] = timestamp del ultimo reset
 
 local function resetLocalCharacter()
 	local char = LocalPlayer.Character
@@ -1361,14 +1359,10 @@ task.spawn(function()
 						local oHum = oChar and oChar:FindFirstChildOfClass("Humanoid")
 						if oHum and oHum.Health > 0 and oHum.MaxHealth > 0
 							and oHum.Health / oHum.MaxHealth <= INTRUDER_HEALTH_THRESHOLD then
-							local last = intruderResetAt[other.UserId] or 0
-							if os.clock() - last >= INTRUDER_RESET_COOLDOWN then
-								intruderResetAt[other.UserId] = os.clock()
-								print("[NPCPath] Intruso " .. other.Name
-									.. " por debajo del 10% de vida: RESET del jugador local")
-								resetLocalCharacter()
-								break
-							end
+							print("[NPCPath] Intruso " .. other.Name
+								.. " por debajo del 10% de vida: RESET del jugador local")
+							resetLocalCharacter()
+							break
 						end
 					end
 				end
