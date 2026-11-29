@@ -275,18 +275,66 @@ local function runAutoDungeonStart()
 	-- Jerarquia respetada: los PASAJEROS de amigos whitelist (carry) NO son
 	-- intrusos, igual que en el resto del script.
 	local launchAborted = false
+	local launchLogged = false
 	local PlayersService = game:GetService("Players")
-	local function memberIsIntruder(memberName)
-		if memberName == LocalPlayer.Name then return false end
-		local member = PlayersService:FindFirstChild(memberName)
-		if member and member:IsA("Player") then
-			-- Nombre resuelto a un jugador del servidor: intruso solo si no
-			-- es whitelist ni pasajero de un amigo whitelist
-			return not isWhitelistedPlayer(member) and not isPassengerOfWhitelist(member)
+
+	-- Resuelve una entrada de la lista members a jugador(es) del servidor.
+	-- NOTA (bug del rejoin falso): antes solo se resolvia por UserName
+	-- (Players:FindFirstChild). Si el servidor broadcastea la lista en otro
+	-- formato (DisplayName, habitual para mostrar nombres en la GUI del
+	-- party, o UserId), TODAS las entradas quedaban "sin resolver" y se
+	-- trataban como intrusos por defecto -> abort con rejoin inmediato en
+	-- cada countdown aunque no hubiera ningun intruso real (el propio
+	-- nombre del jugador tambien fallaba si su DisplayName != UserName).
+	-- Ahora se resuelve por UserId, UserName y DisplayName, con prioridad
+	-- al UserName (unico e infalsificable) sobre el DisplayName (colisionable).
+	local function resolveMember(entry)
+		if type(entry) == "number" then
+			-- entrada numerica: UserId directo
+			local p = PlayersService:GetPlayerByUserId(entry)
+			if p then return { p } end
+			return {}
 		end
-		-- Nombre NO resuelto (no esta en el servidor): no verificable ->
-		-- tratarlo como intruso (no arriesgar la dungeon con el)
-		return true
+		local name = tostring(entry)
+		-- mi propia entrada (por Name o DisplayName): nunca intruso
+		if name == LocalPlayer.Name or name == LocalPlayer.DisplayName then
+			return { LocalPlayer }
+		end
+		local byName = PlayersService:FindFirstChild(name)
+		if byName and byName:IsA("Player") then
+			-- UserName exacto: resolucion unica y fiable
+			return { byName }
+		end
+		-- DisplayName: puede colisionar entre varios jugadores; recoger
+		-- TODOS los que coincidan y decidir en memberIsIntruder
+		local matches = {}
+		for _, other in PlayersService:GetPlayers() do
+			if other.DisplayName == name then
+				table.insert(matches, other)
+			end
+		end
+		return matches
+	end
+
+	local function memberIsIntruder(entry)
+		local matches = resolveMember(entry)
+		if #matches == 0 then
+			-- Entrada NO resuelta a ningun jugador del servidor: no
+			-- verificable -> tratarla como intruso (no arriesgar la dungeon
+			-- con el)
+			return true
+		end
+		-- Varios matches (colision de DisplayName): solo es segura si TODOS
+		-- los matches son amigos; una colision whitelist+intruso es ambigua
+		-- y por seguridad se trata como intrusa
+		for _, member in ipairs(matches) do
+			if not (member == LocalPlayer
+				or isWhitelistedPlayer(member)
+				or isPassengerOfWhitelist(member)) then
+				return true
+			end
+		end
+		return false
 	end
 	local function abortLaunchIntruder(intruderName)
 		if launchAborted then return end
@@ -305,6 +353,23 @@ local function runAutoDungeonStart()
 		if type(data) == "table" then
 			if data.t == "party" then
 				partyData = data
+				-- DEBUG de diagnostico: log UNA vez por launching la lista
+				-- members TAL CUAL la manda el servidor (formato: UserName vs
+				-- DisplayName vs UserId), para poder confirmar la causa si
+				-- vuelve a haber un abort falso
+				if data.launching == true and type(data.members) == "table" then
+					if not launchLogged then
+						launchLogged = true
+						local parts = {}
+						for _, m in ipairs(data.members) do
+							table.insert(parts, tostring(m))
+					end
+						print("[AutoDungeonStart] DEBUG members durante launching: "
+							.. table.concat(parts, ", "))
+					end
+				else
+					launchLogged = false
+				end
 				-- Chequeo en CADA update del party (el servidor broadcastea cada
 				-- segundo durante el countdown, y esa es la unica via por la que
 				-- la lista members puede cambiar): si estamos launching y hay un
