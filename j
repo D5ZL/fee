@@ -109,6 +109,9 @@ local WHITELIST = {
 	[5513010056] = true,
 	[2702397187] = true,
 	[3507490522] = true,
+	[12072225007] = true,
+	[12072293036] = true,
+	[2373941702] = true,
 }
 
 local function isWhitelistedPlayer(player)
@@ -832,7 +835,12 @@ local function runAutoDungeonStart()
 		print("[AutoDungeonStart] Fase 1: yendo al borde del pad")
 		local rel = Vector3.new(hrp.Position.X - padCenter.X, 0, hrp.Position.Z - padCenter.Z)
 		local u = rel.Magnitude > 0.001 and rel.Unit or Vector3.new(0, 0, -1)
-		local factor = 1 / math.max(math.abs(u.X) / halfX, math.abs(u.Z) / halfZ)
+		-- NOTA: -1 al factor mete el punto UN STUD mas hacia el centro del
+		-- pad. Antes el punto era el borde EXACTO, que segun la direccion de
+		-- approach cae rozando la esquina del rectangulo y provocaba bugs
+		-- (GUI que no aparece / join perdido). Con 1 stud de margen el
+		-- personaje queda claramente dentro del pad.
+		local factor = 1 / math.max(math.abs(u.X) / halfX, math.abs(u.Z) / halfZ) - 1
 		local edge = padCenter + u * factor
 		local status = walkToMonitored(Vector3.new(edge.X, floorY, edge.Z))
 		print("[AutoDungeonStart] walkToMonitored (fase 1) -> " .. tostring(status))
@@ -1304,6 +1312,65 @@ task.spawn(function()
 					print("[NPCPath] Un companero entro en la dungeon: MODO DISCRETO (caminando, sin auto skill)")
 				else
 					print("[NPCPath] Ya estamos solos en la dungeon: modo normal (flotando + auto skill)")
+				end
+			end
+		end
+	end
+end)
+
+-- ==================== Vigilancia de intrusos con vida baja ====================
+-- Comprueba cada segundo la vida de los jugadores NO whitelist (intrusos)
+-- en la dungeon. Si alguno cae por debajo del 10% de vida, se hace RESET
+-- del personaje local (muerte/respawn inmediato).
+-- NOTA: el reset solo se dispara si el jugador local esta VIVO (no tiene
+-- sentido resetear un personaje muerto/respawneando).
+-- NOTA: cooldown por intruso (INTRUDER_RESET_COOLDOWN): sin el, mientras
+-- el intruso siga por debajo del 10% se dispararia un reset cada segundo.
+local INTRUDER_HEALTH_THRESHOLD = 0.10
+local INTRUDER_RESET_COOLDOWN = 10
+local intruderResetAt = {} -- [UserId] = timestamp del ultimo reset
+
+local function resetLocalCharacter()
+	local char = LocalPlayer.Character
+	if not char or not char.Parent then
+		return false
+	end
+	local hum = char:FindFirstChildOfClass("Humanoid")
+	if hum and hum.Health > 0 then
+		hum.Health = 0
+	end
+	-- Respaldo: si el Health = 0 no bastara (p.ej. humanoid resistente),
+		-- romper las joints del personaje fuerza la muerte SI o SI
+	if char.Parent then
+		char:BreakJoints()
+	end
+	return true
+end
+
+task.spawn(function()
+	while true do
+		task.wait(1)
+		if not inMainGame then
+			-- Solo resetear si el jugador local esta vivo ahora mismo
+			local char = LocalPlayer.Character
+			local myHum = char and char:FindFirstChildOfClass("Humanoid")
+			if char and char.Parent and myHum and myHum.Health > 0 then
+				for _, other in Players:GetPlayers() do
+					if other ~= LocalPlayer and not isWhitelistedPlayer(other) then
+						local oChar = other.Character
+						local oHum = oChar and oChar:FindFirstChildOfClass("Humanoid")
+						if oHum and oHum.Health > 0 and oHum.MaxHealth > 0
+							and oHum.Health / oHum.MaxHealth <= INTRUDER_HEALTH_THRESHOLD then
+							local last = intruderResetAt[other.UserId] or 0
+							if os.clock() - last >= INTRUDER_RESET_COOLDOWN then
+								intruderResetAt[other.UserId] = os.clock()
+								print("[NPCPath] Intruso " .. other.Name
+									.. " por debajo del 10% de vida: RESET del jugador local")
+								resetLocalCharacter()
+								break
+							end
+						end
+					end
 				end
 			end
 		end
@@ -2794,6 +2861,11 @@ RunService.Heartbeat:Connect(function(dt)
 	-- Si el jugador o el amigo del carry bajan del 30% de vida, subir
 	-- 30 studs inmediatamente (una sola vez) y quedarse suspendido hasta
 	-- que ambos vuelvan a estar por encima del 30%.
+	-- MODO DISCRETO: con compania NO whitelist en la dungeon la orbita de
+	-- seguridad NO corre (volar en circulos delataria el autofarm). No se
+	-- hace nada especial: el jugador sigue con el flujo normal (caminando);
+	-- cuando el intruso se va (discreetMode = false) la proteccion se
+	-- re-activa sola, igual que el resto del sistema.
 	local lowHealth = humanoid.MaxHealth > 0
 		and humanoid.Health / humanoid.MaxHealth < SAFETY_HEALTH_THRESHOLD
 	if not lowHealth and carryFriend and carryFriend.Parent ~= nil then
@@ -2805,7 +2877,7 @@ RunService.Heartbeat:Connect(function(dt)
 		end
 	end
 
-	if lowHealth then
+	if lowHealth and not discreetMode then
 		if not safetyState.active then
 			safetyState.active = true
 			-- Centro de la orbita: la posicion XZ donde estaba el jugador al
@@ -2841,6 +2913,13 @@ RunService.Heartbeat:Connect(function(dt)
 		)
 		hrp.CFrame = orbitCFrame
 		return
+	end
+	-- Transicion discreta a mitad de orbita: si el modo discreto se activo
+	-- mientras orbitabamos (el jugador quedo 60 studs en el aire), bajarlo
+	-- de vuelta a su altura original con un solo CFrame para que caiga al
+	-- suelo y continue con el flujo normal caminando.
+	if discreetMode and safetyState.active then
+		hrp.CFrame = hrp.CFrame - Vector3.new(0, SAFETY_OFFSET_Y, 0)
 	end
 	safetyState.active = false
 
