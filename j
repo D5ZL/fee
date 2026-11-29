@@ -262,14 +262,97 @@ local function runAutoDungeonStart()
 	-- bloqueado en la Fase 0 esperando al carrier); si no somos lider,
 	-- esperar a que el lider lance.
 	local partyData = nil
+	-- ==================== Watchdog de intrusos durante el launching ====================
+	-- La lista de miembros del party (NOMBRES) se re-broadcastea por este
+	-- remote en cada update (una vez por segundo durante el countdown de
+	-- 3s tras pulsar START). Durante el launching (countdown 3->0 / "Entering
+	-- the dungeon...") NO hay tiempo para alejarse del pad: si un nombre
+	-- NO whitelist aparece en la lista es un INTRUSO colado en el party ->
+	-- abort inmediato con un rejoin al MISMO servidor (NO server-hop): al
+	-- salir y reentrar se pierde la membresia del party y no se entra a la
+	-- dungeon con el. Fuera del launching este watchdog no actua: se
+	-- encarga la medida de alejamiento del pad, que tiene tiempo de sobra.
+	-- Jerarquia respetada: los PASAJEROS de amigos whitelist (carry) NO son
+	-- intrusos, igual que en el resto del script.
+	local launchAborted = false
+	local PlayersService = game:GetService("Players")
+	local function memberIsIntruder(memberName)
+		if memberName == LocalPlayer.Name then return false end
+		local member = PlayersService:FindFirstChild(memberName)
+		if member and member:IsA("Player") then
+			-- Nombre resuelto a un jugador del servidor: intruso solo si no
+			-- es whitelist ni pasajero de un amigo whitelist
+			return not isWhitelistedPlayer(member) and not isPassengerOfWhitelist(member)
+		end
+		-- Nombre NO resuelto (no esta en el servidor): no verificable ->
+		-- tratarlo como intruso (no arriesgar la dungeon con el)
+		return true
+	end
+	local function abortLaunchIntruder(intruderName)
+		if launchAborted then return end
+		if game.JobId == "" then
+			-- En Studio no hay JobId: no se puede rejoin al mismo servidor
+			warn("[AutoDungeonStart] Intruso en el party durante launching ("
+				.. tostring(intruderName) .. ") pero sin JobId (Studio): abort omitido")
+			return
+		end
+		launchAborted = true
+		print("[AutoDungeonStart] INTRUSO en el party durante launching: "
+			.. tostring(intruderName) .. " -> rejoin inmediato al MISMO servidor")
+		TeleportService:TeleportToPlaceInstance(game.PlaceId, game.JobId, LocalPlayer)
+	end
 	remote.OnClientEvent:Connect(function(data)
 		if type(data) == "table" then
 			if data.t == "party" then
 				partyData = data
+				-- Chequeo en CADA update del party (el servidor broadcastea cada
+				-- segundo durante el countdown, y esa es la unica via por la que
+				-- la lista members puede cambiar): si estamos launching y hay un
+				-- nombre no whitelist en members, abort AHORA. Se chequean TODOS
+				-- los miembros, no solo los nuevos: si un intruso se colo justo
+				-- al pulsar START, el primer update de launching ya lo detecta.
+				if data.launching == true and type(data.members) == "table" then
+					for _, memberName in ipairs(data.members) do
+						if memberIsIntruder(memberName) then
+							abortLaunchIntruder(memberName)
+							return
+						end
+					end
+				end
 			elseif data.t == "error" then
 				-- el servidor rechaza join/start con un mensaje: log para diagnostico
 				print("[AutoDungeonStart] Error del servidor: " .. tostring(data.text))
 			end
+		end
+	end)
+	-- ==================== Chequeo proactivo durante launching (race vs teleport) ====================
+	-- PROBLEMA: el watchdog de arriba solo reacciona cuando el servidor
+	-- envia un update del party (1 vez por segundo durante el countdown).
+	-- Si al llegar el contador a 0 el servidor teleporta directamente SIN
+	-- ultimo broadcast (o lo manda mientras ya teleporta), el chequeo por
+	-- evento llega tarde: el teleport del servidor nos gana la carrera.
+	-- SOLUCION: mientras launching este activo, este bucle re-verifica la
+	-- lista members cada 0.05s (20 veces por segundo) usando los datos ya
+	-- cacheados en partyData, SIN esperar nuevos broadcasts. En el instante
+	-- en que el contador llega a 0 el teleport del servidor es inminente
+	-- (mandara SI o SI a todos los de la lista): si hay un nombre/figura NO
+	-- whitelist, el rejoin se dispara en milisegundos y abandona el servidor
+	-- ANTES de que el teleport del servidor nos capture. El rejoin al MISMO
+	-- servidor hace que perdamos la membresia del party: la dungeon arranca
+	-- sin nosotros y sin el intruso viendonos.
+	task.spawn(function()
+		while not launchAborted do
+			if partyData
+				and partyData.launching == true
+				and type(partyData.members) == "table" then
+				for _, memberName in ipairs(partyData.members) do
+					if memberIsIntruder(memberName) then
+						abortLaunchIntruder(memberName)
+						return
+					end
+				end
+			end
+			task.wait(0.05)
 		end
 	end)
 	local function amLeader()
@@ -1003,7 +1086,7 @@ end)
 -- Constantes ajustables. La velocidad se puede cambiar en la GUI (TextBox + OK).
 -- NOTA: todas las distancias estan en studs.
 local CONFIG = {
-	SPEED = 200,                 -- velocidad de desplazamiento (studs/seg). Se aplica
+	SPEED = 400,                 -- velocidad de desplazamiento (studs/seg). Se aplica
 	-- como magnitud del Vector3 del BodyVelocity
 	ARRIVE_DISTANCE = 5,         -- distancia al objetivo a la que se considera
 	-- "llegado" y se detiene (velocity = 0)
@@ -2934,7 +3017,13 @@ RunService.Heartbeat:Connect(function(dt)
 	-- como si el sistema de carry no existiera (el auto path normal
 	-- sigue corriendo mientras cargas al amigo). Lo mismo si el amigo
 	-- muere: no se congela nada, solo se reintenta cuando respawnee.
-	if autoCarryEnabled and carryFriend then
+	-- MODO DISCRETO: con compania NO whitelist en la dungeon el Auto Carry
+	-- se INHABILITA por completo (no se vuela hacia el amigo ni se envian
+	-- requests de carry): se actua como si el amigo seleccionado no
+	-- existiera hasta que el intruso se vaya. Al salir el intruso
+	-- (discreetMode = false) el ciclo de carry se re-activa solo, igual
+	-- que el resto del sistema.
+	if autoCarryEnabled and carryFriend and not discreetMode then
 		if carryFriend.Parent == nil then
 			-- El amigo se fue del juego: soltar seleccion y resetear
 			carryFriend = nil
@@ -3231,8 +3320,18 @@ RunService.Heartbeat:Connect(function(dt)
 		local nearest = findTargetNPC(hrp.Position)
 		if nearest ~= currentTarget then
 			if nearest and isNPCLowHealth(nearest) then
-				-- Hay un NPC con vida baja: cambiar para rematarlo
-				currentTarget = nearest
+				-- Hay un NPC con vida baja: cambiar para rematarlo...
+				-- PERO si el objetivo actual tambien esta con vida baja y vivo,
+				-- se mantiene (stickiness): a 400 studs/s el "mas cercano con
+				-- vida baja" cambia constantemente entre scans y el jugador
+				-- oscillaba entre dos NPCs sin matar ninguno.
+				if currentTarget
+					and isNPCAlive(currentTarget)
+					and isNPCLowHealth(currentTarget) then
+					-- Mantener el objetivo actual (mismo tier de vida baja)
+				else
+					currentTarget = nearest
+				end
 			elseif not currentTarget or not isNPCAlive(currentTarget) then
 				-- No hay objetivo actual valido: tomar el nuevo
 				currentTarget = nearest
