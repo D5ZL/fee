@@ -39,9 +39,9 @@
 	 - Progresion .......... al resolver todos los prompts, va al centro del
 	                          siguiente area UNA sola vez
 	 - Main Loop ........... Heartbeat que decide el objetivo y aplica la velocidad
-	 - AutoDungeonStart .... SOLO juego MAIN: camina al PadTrigger de la
-	                          DungeonEntrance, entra gradualmente hasta que
-	                          salga la GUI de la dungeon y pulsa START
+	 - AutoDungeonStart .... SOLO juego MAIN: camina en linea recta a la
+	                          coordenada fija PAD_STOP hasta que salga la
+	                          GUI de la dungeon y pulsa START
 	                          (fusionado del antiguo script AutoDungeonStart)
 	 - GUI ................. panel con toggles (tecla K para mostrar/ocultar)
 	 - Keybinds / Draggable movimientos de la ventana
@@ -63,6 +63,26 @@ local UserInputService = game:GetService("UserInputService")
 local TweenService = game:GetService("TweenService")
 
 local LocalPlayer = Players.LocalPlayer
+
+-- ==================== Sprint: pulsar Shift UNA sola vez ====================
+-- PRIMERA accion del script, ejecutada al INSTANTE (sin esperas).
+-- El boton de correr del juego se activa con la tecla Shift (toggle).
+-- Se pulsa UNA unica vez al arrancar el script:
+--  - en el juego MAIN: UNA vez
+--  - en la dungeon: UNA vez (la primera)
+-- El script se reinicia en cada place (el teleport a la dungeon lanza
+-- una copia nueva), asi que una sola pulsacion por ejecucion cubre
+-- ambos casos sin repetirse nunca dentro del mismo juego.
+local ok, vim = pcall(function()
+	return game:GetService("VirtualInputManager")
+end)
+if ok and vim then
+	vim:SendKeyEvent(true, Enum.KeyCode.LeftShift, false, game, 0)
+	vim:SendKeyEvent(false, Enum.KeyCode.LeftShift, false, game, 0)
+	print("[NPCPath] Shift pulsado al INSTANTE (sprint activado)")
+else
+	warn("[NPCPath] VirtualInputManager no disponible: Shift (sprint) no pulsado")
+end
 
 -- Modulo Icon (TopbarPlus) para controlar el boton AutoAttack de la topbar
 local iconOk, IconLib = pcall(function()
@@ -94,35 +114,60 @@ end
 print("[NPCPath] Juego detectado: "
 	.. (inMainGame and "MAIN (AutoDungeonStart activo, resto desactivado)" or "DUNGEON (NPCPath activo)"))
 
--- ==================== Whitelist de amigos ====================
+-- ==================== Whitelist: parejas e independientes ====================
 -- Jugadores de confianza. Reglas en todo el sistema:
 --  - DUNGEON: NO activan el modo discreto (solo la compania NO
 --    whitelist es considerada hostil)
 --  - MAIN (AutoPad): NO son hostiles (no se les retrocede, no
---    bloquean el pad, no generan niveles de amenaza)
---  - CARRY: sus solicitudes de carry se auto-aceptan, y cuando se
---    detecta uno en el main se le envia carry para entrar JUNTOS a
---    la dungeon (ver el watcher de la seccion AutoDungeonStart)
-local WHITELIST = {
-	[3769041109] = true,
-	[11970258853] = true,
-	[5513010056] = true,
-	[2702397187] = true,
-	[3507490522] = true,
-	[12072225007] = true,
-	[12072293036] = true,
-	[2373941702] = true,
+--    bloquean el pad, no generan niveles de amenaza). Los miembros
+--    de otras parejas NO se evitan ni se esperan entre si
+--  - CARRY: solo NUESTRA PAREJA se espera y su solicitud se
+--    auto-acepta; los demas miembros whitelist (otras parejas,
+--    independientes) se ignoran por completo en el flujo del MAIN
+local COUPLES = {
+	{ 3769041109, 3507490522 },
+	{ 11970258853, 5513010056 },
+	{ 12072293036, 12072225007 },
 }
+
+-- Jugadores independientes: no tienen pareja, entran solos
+local INDEPENDENT = {
+	[2373941702] = true,
+	[2702397187] = true,
+}
+
+-- Set plano con TODOS los miembros (parejas + independientes)
+local WHITELIST = {}
+for _, couple in ipairs(COUPLES) do
+	WHITELIST[couple[1]] = true
+	WHITELIST[couple[2]] = true
+end
+for userId in pairs(INDEPENDENT) do
+	WHITELIST[userId] = true
+end
 
 local function isWhitelistedPlayer(player)
 	return player ~= nil and WHITELIST[player.UserId] == true
 end
 
--- Primer amigo whitelist presente en el servidor (excluyendome)
-local function findWhitelistFriend()
-	for _, other in Players:GetPlayers() do
-		if other ~= LocalPlayer and WHITELIST[other.UserId] then
-			return other
+-- La PAREJA del jugador local presente en el servidor, o nil si:
+--  - somos independientes / no estamos en el whitelist
+--  - nuestra pareja no esta conectada a este servidor
+local function getMyPartner()
+	for _, couple in ipairs(COUPLES) do
+		local partnerId
+		if couple[1] == LocalPlayer.UserId then
+			partnerId = couple[2]
+		elseif couple[2] == LocalPlayer.UserId then
+			partnerId = couple[1]
+		end
+		if partnerId then
+			for _, other in Players:GetPlayers() do
+				if other.UserId == partnerId then
+					return other
+				end
+			end
+			return nil
 		end
 	end
 	return nil
@@ -136,19 +181,6 @@ local function hasNonWhitelistCompany()
 		end
 	end
 	return false
-end
-
--- Todos los amigos whitelist presentes en el servidor (excluyendome).
--- Usado por la coordinacion 2-4 jugadores: cada carrier lleva a un
--- pasajero y el AutoPad lanza al grupo completo junto.
-local function findWhitelistFriends()
-	local list = {}
-	for _, other in Players:GetPlayers() do
-		if other ~= LocalPlayer and WHITELIST[other.UserId] then
-			table.insert(list, other)
-		end
-	end
-	return list
 end
 
 -- Jugador NO whitelist que viaja como PASAJERO de un amigo whitelist
@@ -188,16 +220,17 @@ local function isCarryLinked(friend)
 	return false
 end
 
--- Estoy siendo cargado por un amigo whitelist (el amigo nos lleva a
--- la dungeon con su propio AutoPad)
-local function isCarriedByWhitelistFriend()
+-- Estoy siendo cargado por MI PAREJA (ella nos lleva a la dungeon
+-- con su propio AutoPad). Los demas miembros whitelist NO cuentan
+-- aqui: si otro amigo nos carga, no se libera ninguna pausa
+local function isCarriedByPartner()
 	local myChar = LocalPlayer.Character
 	if not myChar then return false end
 	local myHum = myChar:FindFirstChildOfClass("Humanoid")
 	if not myHum or not myHum.Sit then return false end
-	local friend = findWhitelistFriend()
-	if friend then
-		local frChar = friend.Character
+	local partner = getMyPartner()
+	if partner then
+		local frChar = partner.Character
 		if frChar and frChar:FindFirstChild("Seat") then
 			return true
 		end
@@ -208,9 +241,10 @@ end
 -- ==================== AutoDungeonStart (SOLO juego MAIN) ====================
 -- Fusion del antiguo script AutoDungeonStart dentro de NPCPath.
 -- Si estamos en el juego MAIN (inMainGame = true), esta seccion lleva al
--- jugador al borde del PadTrigger de la DungeonEntrance, entra con pasos
--- de 1 stud hasta que la GUI de la dungeon confirme que estamos dentro,
--- y pulsa START. Vigilancia CONTINUA, incluso durante el cooldown de
+-- jugador en UN SOLO trazo recto a la coordenada fija PAD_STOP hasta que
+-- la GUI de la dungeon confirme que estamos dentro, y pulsa START. No
+-- usa el PadTrigger para nada (solo la coordenada y la GUI). Vigilancia
+-- CONTINUA, incluso durante el cooldown de
 -- lanzamiento (~3s tras START). Si hay gente en el pad y tras UN MINUTO
 -- seguimos bloqueados, hace server-hop (rejoin a otro servidor con menos
 -- jugadores).
@@ -229,7 +263,15 @@ local function runAutoDungeonStart()
 		warn("[AutoDungeonStart] Sin DungeonEntrance, seccion inactiva")
 		return
 	end
-	print("[AutoDungeonStart] Seccion iniciada, DungeonEntrance encontrada")
+	-- PadTrigger: SOLO para la logica de intrusos y escape (igual que
+	-- en NPCPathOld). El acercamiento/entrada al pad sigue usando la
+	-- coordenada fija PAD_STOP.
+	local pad = entrance:FindFirstChild("PadTrigger") or entrance:WaitForChild("PadTrigger", 10)
+	if not pad then
+		warn("[AutoDungeonStart] No se encontró DungeonEntrance.PadTrigger")
+		return
+	end
+	print("[AutoDungeonStart] PadTrigger encontrado @ " .. tostring(pad.Position))
 
 	local remote = ReplicatedStorage:WaitForChild("DungeonPartyRemote", 15)
 	if not remote then
@@ -237,12 +279,7 @@ local function runAutoDungeonStart()
 		return
 	end
 
-	local pad = entrance:FindFirstChild("PadTrigger") or entrance:WaitForChild("PadTrigger", 10)
-	if not pad then
-		warn("[AutoDungeonStart] No se encontró DungeonEntrance.PadTrigger")
-		return
-	end
-	print("[AutoDungeonStart] PadTrigger encontrado @ " .. tostring(pad.Position))
+	print("[AutoDungeonStart] Seccion iniciada, DungeonEntrance encontrada")
 
 	-- ==================== Estado del party (LIDER) ====================
 	-- El juego broadcastea los datos del party (leader, members,
@@ -363,7 +400,7 @@ local function runAutoDungeonStart()
 						local parts = {}
 						for _, m in ipairs(data.members) do
 							table.insert(parts, tostring(m))
-					end
+						end
 						print("[AutoDungeonStart] DEBUG members durante launching: "
 							.. table.concat(parts, ", "))
 					end
@@ -427,12 +464,22 @@ local function runAutoDungeonStart()
 		return partyData ~= nil and partyData.launching == true
 	end
 
+	-- ==================== Geometria ====================
+	-- OBJETIVO DEL JUGADOR: coordenada fija medida en el mundo (el eje Y
+	-- no importa, MoveTo lo resuelve solo). Ya esta dentro del pad a la
+	-- distancia perfecta: TODO acercamiento/entrada al pad usa esta
+	-- coordenada, nunca la geometria del pad.
+	local PAD_STOP = Vector3.new(-143.389, 641.24, 451.521)
+	-- GEOMETRIA REAL DEL PAD (logica de intrusos y escape): igual que en
+	-- NPCPathOld, la deteccion de intrusos, la ocupacion y el retreat
+	-- usan la posicion y el tamano reales del PadTrigger.
 	local padCenter = pad.Position
 	local halfX = pad.Size.X / 2
 	local halfZ = pad.Size.Z / 2
 	local floorY = padCenter.Y - pad.Size.Y / 2
 
-	-- Configuración (distancias medidas desde el BORDE del PadTrigger)
+	-- Configuración (distancias medidas desde el BORDE del pad real,
+	-- usadas SOLO por la logica de intrusos)
 	local SCAN_RADIUS = 50
 	local PRECAUTION_DIST = 20
 	local DANGER_DIST = 10
@@ -466,6 +513,22 @@ local function runAutoDungeonStart()
 		return char, hrp, hum
 	end
 
+	-- Frenado en seco: al llegar al pad con run activo (26 studs/s), la
+	-- inercia lleva al personaje varios studs mas alla del punto de
+	-- parada y lo saca del pad (GUI fuera -> retry -> volver a entrar).
+	-- Esto detiene el movimiento EN EL INSTANTE de llegada: MoveTo a la
+	-- posicion actual cancela el caminado y la velocidad horizontal a
+	-- cero elimina el deslizamiento por inercia.
+	local function haltChar()
+		local char, hrp, hum = getChar()
+		if not char then return end
+		hum:MoveTo(hrp.Position)
+		hrp.AssemblyLinearVelocity = Vector3.new(0, hrp.AssemblyLinearVelocity.Y, 0)
+	end
+
+	-- Distancia al BORDE del pad (SOLO para la logica de intrusos: niveles
+	-- de amenaza y ocupacion). El acercamiento del jugador nunca usa esta
+	-- funcion, usa PAD_STOP directamente.
 	local function distToPad(pos)
 		local dx = math.abs(pos.X - padCenter.X) - halfX
 		local dz = math.abs(pos.Z - padCenter.Z) - halfZ
@@ -663,7 +726,11 @@ local function runAutoDungeonStart()
 				lastProgressAt = os.clock()
 			end
 			hum:MoveTo(target)
-			task.wait(0.2)
+			-- NOTA: intervalo corto (0.05s) a proposito: con run de 26 studs/s,
+			-- un intervalo de 0.2s dejaba pasar 5.2 studs entre chequeos y el
+			-- personaje se pasaba del objetivo (y del pad). Con 0.05s el
+			-- sobrepaso maximo es ~1.3 studs.
+			task.wait(0.05)
 		end
 		return "timeout"
 	end
@@ -774,16 +841,16 @@ local function runAutoDungeonStart()
 					print("[AutoDungeonStart] GUI desaparecida (esperando lider): gracia de "
 						.. LAUNCH_GRACE .. "s para confirmar launching...")
 					local graceT0 = os.clock()
-						while os.clock() - graceT0 < LAUNCH_GRACE do
-							if not autoPadEnabled then return "disabled" end
-							if whitelistHold then return "hold" end
-							if partyLaunching() then
-								launched = true
-								print("[AutoDungeonStart] Lanzado a la mazmorra (START del lider, confirmado en gracia)")
-								return "ok"
+					while os.clock() - graceT0 < LAUNCH_GRACE do
+						if not autoPadEnabled then return "disabled" end
+						if whitelistHold then return "hold" end
+						if partyLaunching() then
+							launched = true
+							print("[AutoDungeonStart] Lanzado a la mazmorra (START del lider, confirmado en gracia)")
+							return "ok"
 						end
 						task.wait(0.2)
-						end
+					end
 					print("[AutoDungeonStart] GUI desaparecida sin START del lider tras la gracia: fallo, volviendo al pad")
 					return "retry"
 				end
@@ -800,27 +867,26 @@ local function runAutoDungeonStart()
 		return "retry"
 	end
 
-	-- ==================== Watcher de amigos whitelist (2-4 jugadores) ====================
-	-- En el juego MAIN chequea CADA SEGUNDO los amigos whitelist y
-	-- coordina la entrada conjunta a la dungeon (grupos de 2 a 4):
-	--  1. Emparejamiento: cada jugador del grupo lleva a un PASAJERO
-	--     (carry). Yo me emparejo con el primer amigo LIBRE (que no
-	--     carga ni es cargado); los amigos que ya van emparejados entre
-	--     si no me retienen.
-	--  2. Amigo sin personaje todavia (cargando el juego) -> pausar el
-	--     AutoPad hasta 20 segundos extra mientras le carga
-	--  3. Amigo con personaje listo -> enviarle request de carry (reintento
-	--     cada 3s); como el amigo tambien tiene el script, la auto-acepta
+	-- ==================== Watcher de la PAREJA ====================
+	-- En el juego MAIN chequea CADA SEGUNDO NUESTRA PAREJA y coordina
+	-- la entrada conjunta a la dungeon:
+	--  1. Sin pareja en el servidor (o jugador independiente): no se
+	--     espera a NADIE. Los demas miembros whitelist (otras parejas,
+	--     independientes) se ignoran por completo
+	--  2. Pareja sin personaje todavia (cargando el juego) -> pausar
+	--     el AutoPad hasta 20 segundos extra mientras le carga
+	--  3. Pareja con personaje listo -> enviarle request de carry
+	--     (reintento cada 3s); como la pareja tambien tiene el script,
+	--     la auto-acepta
 	--  4. TIMEOUT de carry: si tras 20 segundos listos el carry no se
-	--     establece, renuncio a esa pareja y sigo solo (o con otro amigo)
-	--  5. Carry activo (en cualquier direccion) -> liberar la pausa: el
-	--     AutoPad nos lanza JUNTOS a la dungeon (los pasajeros NO
-	--     whitelist del grupo no activan la retirada del pad)
+	--     establece, renuncio a la pareja y sigo solo
+	--  5. Carry activo con la pareja (en cualquier direccion) ->
+	--     liberar la pausa: el AutoPad nos lanza JUNTOS a la dungeon
 	local wlFriendSeen = nil
 	local wlSeenAt = 0
 	local wlRequestAt = 0
 	local wlLoadedAt = 0
-	local wlGivenUp = {}
+	local wlGivenUp = false
 
 	local function stepOffPad()
 		local char, hrp, hum = getChar()
@@ -836,93 +902,67 @@ local function runAutoDungeonStart()
 		while true do
 			task.wait(1)
 			if autoPadEnabled then
-				local friends = findWhitelistFriends()
-				-- carry activo con cualquiera de ellos (en cualquier
-				-- direccion): liberar la pausa, vamos juntos
-				local linked = isCarriedByWhitelistFriend()
-				if not linked then
-					for _, fr in ipairs(friends) do
-						if isCarryLinked(fr) then
-							linked = true
-							break
-						end
-					end
-				end
-				if #friends == 0 then
-					-- sin amigos whitelist: liberar la pausa
+				local partner = getMyPartner()
+				-- carry activo con la pareja (en cualquier direccion):
+				-- liberar la pausa, vamos juntos
+				local linked = isCarriedByPartner()
+					or (partner ~= nil and isCarryLinked(partner))
+				if not partner or wlGivenUp then
+					-- sin pareja en el servidor, jugador independiente o
+					-- pareja renunciada por timeout: no esperar a NADIE.
+					-- Los demas miembros whitelist se ignoran (no se les
+					-- espera, no se les pide carry)
 					wlFriendSeen = nil
 					whitelistHold = false
 				elseif linked then
 					-- carry activo: liberar la pausa (vamos juntos)
 					whitelistHold = false
 				else
-					-- Emparejamiento 2-4 jugadores: elegir el primer amigo
-					-- LIBRE (que no carga ni esta siendo cargado) y al que
-					-- no hayamos renunciado por timeout de carry
-					local pair = nil
-					for _, fr in ipairs(friends) do
-						local frChar = fr.Character
-						local frHum = frChar and frChar:FindFirstChildOfClass("Humanoid")
-						local carrying = frChar ~= nil and frChar:FindFirstChild("Seat") ~= nil
-						local carried = frHum ~= nil and frHum.Sit
-						if not carrying and not carried and not wlGivenUp[fr.UserId] then
-							pair = fr
-							break
-						end
+					if wlFriendSeen ~= partner then
+						wlFriendSeen = partner
+						wlSeenAt = os.clock()
+						wlRequestAt = 0
+						wlLoadedAt = 0
+						print("[AutoDungeonStart] Pareja detectada: " .. partner.Name)
 					end
-					if not pair then
-						-- todos los amigos ya estan emparejados entre si (o
-						-- renunciamos a ellos): no esperar mas
-						wlFriendSeen = nil
-						whitelistHold = false
-					else
-						if wlFriendSeen ~= pair then
-							wlFriendSeen = pair
-							wlSeenAt = os.clock()
-							wlRequestAt = 0
-							wlLoadedAt = 0
-							print("[AutoDungeonStart] Amigo whitelist detectado: " .. pair.Name)
+					local frChar = partner.Character
+					local frHrp = frChar and frChar:FindFirstChild("HumanoidRootPart")
+					local frHum = frChar and frChar:FindFirstChildOfClass("Humanoid")
+					local loaded = frHrp ~= nil and frHum ~= nil and frHum.Health > 0
+					if loaded then
+						if wlLoadedAt == 0 then
+							wlLoadedAt = os.clock()
 						end
-						local frChar = pair.Character
-						local frHrp = frChar and frChar:FindFirstChild("HumanoidRootPart")
-						local frHum = frChar and frChar:FindFirstChildOfClass("Humanoid")
-						local loaded = frHrp ~= nil and frHum ~= nil and frHum.Health > 0
-						if loaded then
-							if wlLoadedAt == 0 then
-								wlLoadedAt = os.clock()
-							end
-							-- TIMEOUT: si tras 20s listos el carry no se establece,
-							-- renunciar a esta pareja y seguir (solo o con otro
-							-- amigo libre)
-							if os.clock() - wlLoadedAt >= 20 then
-								print("[AutoDungeonStart] Timeout de carry con " .. pair.Name .. ", renunciando")
-								wlGivenUp[pair.UserId] = true
-								wlFriendSeen = nil
-								whitelistHold = false
-							else
-								-- amigo listo: pedirle carry (reintento cada 3s)
-								whitelistHold = true
-								if os.clock() - wlRequestAt >= 3 then
-									local events = ReplicatedStorage:FindFirstChild("Events")
-									local ev = events and events:FindFirstChild("CarryEvent")
-									if ev then
-										ev:FireServer(pair, "request_carry")
-										wlRequestAt = os.clock()
-										print("[AutoDungeonStart] Carry enviado a " .. pair.Name)
-									end
+						-- TIMEOUT: si tras 20s listos el carry no se
+						-- establece, renunciar a la pareja y seguir solo
+						if os.clock() - wlLoadedAt >= 20 then
+							print("[AutoDungeonStart] Timeout de carry con " .. partner.Name .. ", renunciando")
+							wlGivenUp = true
+							wlFriendSeen = nil
+							whitelistHold = false
+						else
+							-- pareja lista: pedirle carry (reintento cada 3s)
+							whitelistHold = true
+							if os.clock() - wlRequestAt >= 3 then
+								local events = ReplicatedStorage:FindFirstChild("Events")
+								local ev = events and events:FindFirstChild("CarryEvent")
+								if ev then
+									ev:FireServer(partner, "request_carry")
+									wlRequestAt = os.clock()
+									print("[AutoDungeonStart] Carry enviado a " .. partner.Name)
 								end
 							end
-						else
-							-- amigo cargando el juego: esperar hasta 20s extra
-							whitelistHold = (os.clock() - wlSeenAt) < 20
 						end
-						-- si estoy dentro del pad, salir para no lanzarme solo
-						if whitelistHold then
-							local char, hrp, hum = getChar()
-							if char and (guiVisible() or insidePad(hrp.Position)) then
-								print("[AutoDungeonStart] Saliendo del pad para esperar al amigo whitelist")
-								stepOffPad()
-							end
+					else
+						-- pareja cargando el juego: esperar hasta 20s extra
+						whitelistHold = (os.clock() - wlSeenAt) < 20
+					end
+					-- si estoy dentro del pad, salir para no lanzarme solo
+					if whitelistHold then
+						local char, hrp, hum = getChar()
+						if char and (guiVisible() or insidePad(hrp.Position)) then
+							print("[AutoDungeonStart] Saliendo del pad para esperar a la pareja")
+							stepOffPad()
 						end
 					end
 				end
@@ -944,7 +984,7 @@ local function runAutoDungeonStart()
 			-- nuestro "join" se registro primero que el suyo), SOMOS
 			-- nosotros quien debe pulsar START: no esperar al carrier,
 			-- ir directo a doStart.
-			while (whitelistHold or isCarriedByWhitelistFriend())
+			while (whitelistHold or isCarriedByPartner())
 				and not (guiVisible() and amLeader() and not partyLaunching()) do
 				if not autoPadEnabled then return "disabled" end
 				task.wait(0.5)
@@ -979,31 +1019,22 @@ local function runAutoDungeonStart()
 		local char, hrp, hum = getChar()
 		if not char then return "dead" end
 
-		-- Fase 1: borde exacto del PadTrigger
-		print("[AutoDungeonStart] Fase 1: yendo al borde del pad")
-		local rel = Vector3.new(hrp.Position.X - padCenter.X, 0, hrp.Position.Z - padCenter.Z)
-		local u = rel.Magnitude > 0.001 and rel.Unit or Vector3.new(0, 0, -1)
-		-- NOTA: -2 al factor mete el punto DOS STUDS mas hacia el centro del
-		-- pad. Antes el punto era el borde EXACTO, que segun la direccion de
-		-- approach cae rozando la esquina del rectangulo y provocaba bugs
-		-- (GUI que no aparece / join perdido). Con 2 studs de margen el
-		-- personaje queda claramente dentro del pad.
-		local factor = 1 / math.max(math.abs(u.X) / halfX, math.abs(u.Z) / halfZ) - 2
-		local edge = padCenter + u * factor
-		local status = walkToMonitored(Vector3.new(edge.X, floorY, edge.Z))
-		print("[AutoDungeonStart] walkToMonitored (fase 1) -> " .. tostring(status))
-		if status ~= "ok" then return status end
+		-- Fase 1: UN SOLO trazo recto a la coordenada exacta PAD_STOP.
+		-- Sin pasos graduales ni frenados: el jugador camina directo
+		-- a la coordenada y se detiene al llegar.
+		print("[AutoDungeonStart] Fase 1: caminando en linea recta a la coordenada")
+		local st = walkToMonitored(Vector3.new(PAD_STOP.X, floorY, PAD_STOP.Z), 20)
+		if st ~= "ok" then
+			return st
+		end
 
 		char, hrp, hum = getChar()
 		if not char then return "dead" end
 
-		-- Fase 2: entrar con pasos graduales de 1 stud hasta que la GUI se active.
-		-- La GUI visible = estamos dentro del pad (join registrado).
-		local radius = 8 -- distancia al centro del PadStone; el join requiere <= 8
+		-- Fase 2: esperar en la coordenada a que salga la GUI
 		local t0 = os.clock()
 		while os.clock() - t0 < 15 do
 			if not autoPadEnabled then return "disabled" end
-			-- WHITELIST: un amigo se unio mientras entrabamos al pad
 			if whitelistHold then return "hold" end
 			if guiVisible() then break end
 			char, hrp, hum = getChar()
@@ -1018,20 +1049,15 @@ local function runAutoDungeonStart()
 			if occupied or level >= DANGER then
 				return "hold"
 			end
-			-- si ya llegamos al punto pero la GUI no salió: acercarse UN stud más
-			local flat = Vector3.new(hrp.Position.X - padCenter.X, 0, hrp.Position.Z - padCenter.Z)
-			local r = math.max(flat.Magnitude - STEP_STUDS, 1)
-			if r < radius then radius = r end
-			local target = padCenter - u * radius
-			local st = walkToMonitored(Vector3.new(target.X, floorY, target.Z), 4)
-			if st == "hold" or st == "abort" then return st end
-			task.wait(0.3)
+			task.wait(0.2)
 		end
 
 		if not guiVisible() then
 			print("[AutoDungeonStart] La GUI no apareció, reintentando")
 			return "retry"
 		end
+
+		-- GUI visible = estamos en la coordenada con el join registrado
 
 		-- Fase 3: START y vigilar el cooldown de lanzamiento
 		-- NOTA LIDER: el servidor solo acepta "start" del LIDER del
@@ -1196,9 +1222,12 @@ local CONFIG = {
 	RESET_COOLDOWN = 1,     -- segundos de cooldown tras el reset
 	-- para evitar el anti-cheat
 	-- Limpieza de builds (Area1Build/2/3 de cada minimapa)
-	BUILD_DELETE_INTERVAL = 0.25, -- segundos entre eliminaciones de carpetas
-	-- de build (una por tick: nunca de golpe,
-	-- para evitar picos de lag al destruir)
+	BUILD_DELETE_INTERVAL = 0.25, -- segundos entre tandas de eliminacion
+	-- de build (dentro de cada tanda se borran varias cosas limitadas
+	-- por presupuesto de tiempo, para evitar picos de lag al destruir)
+	BUILD_SWEEP_BUDGET = 0.004, -- segundos (4 ms) de trabajo maximo por tanda
+	BUILD_IDLE_INTERVAL = 2, -- segundos entre re-chequeos una vez limpio el
+	-- barrido inicial (sigue capturando instancias que replican tarde)
 }
 
 -- Toggles de estado del sistema (se controlan desde la GUI):
@@ -1442,6 +1471,14 @@ local function moveToGoal(hrp, humanoid, goalPos)
 	end
 end
 
+-- Teletransporte directo a una posicion (prompts y centros de Bounds):
+-- coloca el personaje en el destino y corta cualquier velocidad residual
+-- para que el BodyVelocity no lo arrastre tras el TP.
+local function teleportTo(hrp, humanoid, pos)
+	stopInPlace(hrp, humanoid)
+	hrp.CFrame = CFrame.new(pos)
+end
+
 -- Watcher de companeros: re-chequea cada 2s si sigue habiendo alguien mas
 -- en la dungeon y conmuta el modo discreto EN CALIENTE (sin reiniciar nada).
 task.spawn(function()
@@ -1486,7 +1523,7 @@ local function resetLocalCharacter()
 		hum.Health = 0
 	end
 	-- Respaldo: si el Health = 0 no bastara (p.ej. humanoid resistente),
-		-- romper las joints del personaje fuerza la muerte SI o SI
+	-- romper las joints del personaje fuerza la muerte SI o SI
 	if char.Parent then
 		char:BreakJoints()
 	end
@@ -2506,12 +2543,12 @@ local function getCarryEvent()
 	return events:FindFirstChild("CarryEvent")
 end
 
--- ==================== Auto-aceptar carry de amigos whitelist ====================
--- Si un jugador de la whitelist nos envia una solicitud de carry, se
--- acepta automaticamente: FireServer(sender, "request_accepted"), lo
--- mismo que hace el boton Accept del popup del juego. Como el amigo
--- tambien tiene el script, ambos terminan entrando juntos a la dungeon
--- (uno carga al otro y el AutoPad del carrier hace el lanzamiento).
+-- ==================== Auto-aceptar carry de la PAREJA ====================
+-- Si NUESTRA PAREJA nos envia una solicitud de carry, se acepta
+-- automaticamente: FireServer(sender, "request_accepted"), lo mismo
+-- que hace el boton Accept del popup del juego. Los demas miembros
+-- whitelist (otras parejas, independientes) se IGNORAN: cada pareja
+-- entra a la dungeon por su cuenta.
 task.spawn(function()
 	-- CarryEvent puede replicar tarde: buscarlo sin bloquear
 	while true do
@@ -2520,8 +2557,9 @@ task.spawn(function()
 			ev.OnClientEvent:Connect(function(data)
 				if type(data) == "table" and data.action == "request_carry" then
 					local sender = data.sender
-					if typeof(sender) == "Instance" and sender:IsA("Player") and isWhitelistedPlayer(sender) then
-						print("[NPCPath] Auto-aceptando carry de " .. sender.Name .. " (whitelist)")
+					if typeof(sender) == "Instance" and sender:IsA("Player")
+						and sender == getMyPartner() then
+						print("[NPCPath] Auto-aceptando carry de " .. sender.Name .. " (pareja)")
 						ev:FireServer(sender, "request_accepted")
 					end
 				end
@@ -2598,10 +2636,10 @@ end
 --    ToyBox, Rug, FloorBooks, Door, Desk, Bookshelf, Blocks, Bed)
 -- Son decorado pesado que el auto path no necesita ver.
 --
--- ANTI-LAG: las carpetas de build se borran UNA por intervalo
--- (BUILD_DELETE_INTERVAL) porque contienen cientos de descendientes;
--- los 9 Models de ToyRoom se borran DE GOLPE (son unidades pequeñas,
--- no cientos de cosas dentro). El escaneo se repite cada tick,
+-- ANTI-LAG: las carpetas de build se borran en tandas limitadas por un
+-- presupuesto de tiempo (BUILD_SWEEP_BUDGET) porque contienen cientos de
+-- descendientes; los 9 Models de ToyRoom se borran DE GOLPE (son unidades
+-- pequeñas, no cientos de cosas dentro). El escaneo se repite cada tanda,
 -- asi tambien captura instancias que replican tarde al cliente
 -- (minimapas/ToyRoom que aparecen durante la partida) sin necesitar
 -- conexiones DescendantAdded.
@@ -2743,15 +2781,28 @@ end
 task.spawn(function()
 	if inMainGame then return end -- solo hay decorado de dungeon que limpiar
 	while true do
-		task.wait(CONFIG.BUILD_DELETE_INTERVAL)
-		local target = findNextCleanupTarget()
-		if target then
-			print("[NPCPath] Eliminando decorado local: " .. target:GetFullName())
-			target.Parent = nil
-		else
-			-- Nada pendiente del barrido por intervalos: purgar ToyRoom de golpe
-			purgeToyRoom()
+		-- Tanda activa: eliminar todo lo que se pueda dentro del presupuesto
+		-- de tiempo (BUILD_SWEEP_BUDGET) para no eternizar el barrido, sin
+		-- riesgo de picos de lag: cada Parent = nil es una operacion acotada
+		-- y el presupuesto limita cuanto trabajo cae en un mismo tick.
+		local didWork = false
+		local deadline = os.clock() + CONFIG.BUILD_SWEEP_BUDGET
+		while os.clock() < deadline do
+			local target = findNextCleanupTarget()
+			if target then
+				print("[NPCPath] Eliminando decorado local: " .. target:GetFullName())
+				target.Parent = nil
+				didWork = true
+			else
+				-- Nada pendiente del barrido: purgar ToyRoom de golpe
+				purgeToyRoom()
+				break
+			end
 		end
+		-- Tanda con trabajo: ritmo rapido. Tanda vacia (barrido inicial
+		-- completado): pasar a re-chequeo lento (BUILD_IDLE_INTERVAL) que
+		-- sigue capturando minimapas/ToyRoom que repliquen tarde.
+		task.wait(didWork and CONFIG.BUILD_DELETE_INTERVAL or CONFIG.BUILD_IDLE_INTERVAL)
 	end
 end)
 
@@ -2761,9 +2812,9 @@ end)
 --    low poly rocks, normal trees, stairs, water y western
 --  - hijos directos del Workspace: DinoPackPodiums, SkyDragonPodium y
 --    ChickenEvent
--- Igual que la limpieza de la dungeon: un borrado por intervalo
--- (BUILD_DELETE_INTERVAL) porque son carpetas con muchos descendientes,
--- y el escaneo se repite cada tick para capturar instancias que repliquen
+-- Igual que la limpieza de la dungeon: borrado en tandas limitadas por
+-- presupuesto de tiempo porque son carpetas con muchos descendientes,
+-- y el escaneo se repite cada tanda para capturar instancias que repliquen
 -- tarde al cliente. Al ser un LocalScript la eliminacion es SOLO local
 -- (el servidor y otros jugadores siguen viendo todo); su proposito es
 -- aliviar el renderizado/memoria del propio cliente.
@@ -2813,12 +2864,23 @@ end
 task.spawn(function()
 	if not inMainGame then return end -- solo hay decorado de MAIN que limpiar
 	while true do
-		task.wait(CONFIG.BUILD_DELETE_INTERVAL)
-		local target = findNextMainCleanupTarget()
-		if target then
-			print("[NPCPath] Eliminando decorado del MAIN: " .. target:GetFullName())
-			target.Parent = nil
+		-- Tanda activa con presupuesto de tiempo (igual que la limpieza de
+		-- dungeon): varias eliminaciones por tanda hasta BUILD_SWEEP_BUDGET.
+		local didWork = false
+		local deadline = os.clock() + CONFIG.BUILD_SWEEP_BUDGET
+		while os.clock() < deadline do
+			local target = findNextMainCleanupTarget()
+			if target then
+				print("[NPCPath] Eliminando decorado del MAIN: " .. target:GetFullName())
+				target.Parent = nil
+				didWork = true
+			else
+				break
+			end
 		end
+		-- Tanda vacia: barrido completado, re-chequeo lento por si el MAP
+		-- u otro decorado replica tarde al cliente.
+		task.wait(didWork and CONFIG.BUILD_DELETE_INTERVAL or CONFIG.BUILD_IDLE_INTERVAL)
 	end
 end)
 
@@ -2949,6 +3011,80 @@ task.spawn(function()
 	end
 end)
 
+-- ==================== No-colision GLOBAL del workspace ====================
+-- OBJETIVO: quitar la colision (CanCollide = false) en el CLIENTE de TODO
+-- lo que hay en el workspace, EXCEPTO los suelos donde el jugador debe
+-- poder pisar:
+--  - el Floor del ToyRoom (DungeonMap.ToyRoom.Floor)
+--  - los OuterGround de los Skyline de cada minimapa (el suelo exterior)
+-- EXCLUSIONES del escaneo:
+--  - carpeta "NPC" del workspace: los NPCs aparecen y desaparecen
+--    constantemente; escanearla cada ronda solo generaria trabajo
+--    inutil (y lag) sin aportar nada.
+--  - personajes de los jugadores: la colision del propio personaje la
+--    gestiona el Humanoid y tocarla puede romper su comportamiento.
+-- Igual que el resto de secciones: el cambio es SOLO local y el escaneo se
+-- repite en tandas para capturar instancias que replicen tarde.
+local GLOBAL_COLLIDE_IDLE = 2 -- segundos entre re-chequeos
+
+local function isPlayerCharacter(inst)
+	local character = inst
+	while character and character ~= workspace do
+		if Players:GetPlayerFromCharacter(character) then
+			return true
+		end
+		character = character.Parent
+	end
+	return false
+end
+
+-- Un BasePart conserva la colision si es un suelo pisable: Floor del
+-- ToyRoom o un OuterGround de cualquier Skyline.
+local function keepsCollision(part)
+	if part.Name == "OuterGround" then
+		return true
+	end
+	-- Floor del ToyRoom (cualquier ancestro llamado ToyRoom)
+	if part.Name == "Floor" then
+		local anc = part.Parent
+		while anc and anc ~= workspace do
+			if anc.Name == "ToyRoom" then
+					return true
+				end
+			anc = anc.Parent
+		end
+	end
+	return false
+end
+
+local function applyGlobalNoCollide()
+	local changed = 0
+	for _, inst in ipairs(workspace:GetChildren()) do
+		-- Excluir la carpeta NPC (NPCs apareciendo/desapareciendo a diario:
+		-- escanearla solo cuesta rendimiento) y los personajes de jugadores
+		if inst.Name == "NPC" or isPlayerCharacter(inst) then
+			continue
+		end
+		for _, desc in ipairs(inst:GetDescendants()) do
+			if desc:IsA("BasePart") and desc.CanCollide and not keepsCollision(desc) then
+				desc.CanCollide = false
+				changed = changed + 1
+			end
+		end
+	end
+	return changed
+end
+
+task.spawn(function()
+	while true do
+		local changed = applyGlobalNoCollide()
+		if changed > 0 then
+			print("[NPCPath] No-colision global: " .. changed .. " partes actualizadas")
+		end
+		task.wait(GLOBAL_COLLIDE_IDLE)
+	end
+end)
+
 -- ==================== Main Loop ====================
 -- Corre en cada Heartbeat mientras enabled == true. El orden de los bloques
 -- dentro ES el orden de prioridad (ver encabezado del script):
@@ -2962,6 +3098,8 @@ end)
 -- menor prioridad no sobreescriban la velocidad en ese frame.
 
 local lastScan = 0
+-- Ultimo NPC al que se viajo (para decidir TP vs vuelo en el bloque NPC)
+local lastTravelTarget = nil
 
 -- ==================== Medida de seguridad: vida baja ====================
 -- Siempre presente (no es un switch): cuando el jugador O el amigo del
@@ -3200,9 +3338,12 @@ RunService.Heartbeat:Connect(function(dt)
 				currentTarget = nil
 
 				if bestDist <= CONFIG.ARRIVE_DISTANCE then
+					-- Junto al pickup: esperar a que desaparezca del workspace
+					-- (recogido) antes de seguir con el flujo normal
 					stopInPlace(hrp, humanoid)
 				else
-					moveToGoal(hrp, humanoid, bestPos)
+					-- Teletransporte directo al pickup (antes: volaba hasta el)
+					teleportTo(hrp, humanoid, bestPos)
 				end
 				return
 			end
@@ -3225,7 +3366,10 @@ RunService.Heartbeat:Connect(function(dt)
 		else
 			promptTarget = nil
 			currentTarget = nil
-			moveToGoal(hrp, humanoid, flowState.centerTarget)
+			-- Teletransporte directo al centro del Bounds (antes: caminaba/flotaba)
+			teleportTo(hrp, humanoid, flowState.centerTarget)
+			flowState.centerTarget = nil
+			stopInPlace(hrp, humanoid)
 		end
 		return
 	end
@@ -3262,7 +3406,8 @@ RunService.Heartbeat:Connect(function(dt)
 	-- InputHoldBegin -> espera HoldDuration + 0.2s -> InputHoldEnd.
 	-- NOTA (holdingPrompt): evita lanzar dos activaciones del mismo prompt;
 	--   el prompt se libera (promptTarget = nil) solo cuando Triggered se
-	--   disparo, el prompt quedo deshabilitado, o hubo timeout de 3s.
+	--   disparo o el prompt quedo deshabilitado; si no se resuelve, el hold
+--   se reintenta tras 0.2s mientras el prompt siga activo.
 	-- NOTA (collectedPrompts): el prompt resuelto se marca para no volver a
 	--   buscarlo en esta ronda; scanPrompts reinicia la tabla si todos los
 	--   prompts disponibles ya fueron recogidos.
@@ -3288,18 +3433,16 @@ RunService.Heartbeat:Connect(function(dt)
 				end)
 
 				task.spawn(function()
-					pcall(function()
-						prompt:InputHoldBegin()
-						task.wait(prompt.HoldDuration + 0.2)
-						prompt:InputHoldEnd()
-					end)
-
-					-- Esperar a que el prompt se resuelva: Triggered,
-					-- que se desactive, o timeout de seguridad
-					local waited = 0
-					while not resolved and prompt.Parent and prompt.Enabled and waited < 3 do
-						task.wait(0.1)
-						waited = waited + 0.1
+					-- Hold con la duracion que define el juego (HoldDuration + 0.2s
+					-- de margen). Si el prompt no se resuelve, se reintenta tras 0.2s
+					-- mientras siga activo (antes: esperaba hasta 3s sin reintentar).
+					while not resolved and prompt.Parent and prompt.Enabled do
+						pcall(function()
+							prompt:InputHoldBegin()
+							task.wait(prompt.HoldDuration + 0.2)
+							prompt:InputHoldEnd()
+						end)
+						task.wait(0.2)
 					end
 
 					triggeredConn:Disconnect()
@@ -3320,8 +3463,9 @@ RunService.Heartbeat:Connect(function(dt)
 			return
 		end
 
-		-- Moverse hacia el prompt
-		moveToGoal(hrp, humanoid, pos)
+		-- Teletransporte directo al prompt (antes: caminaba/flotaba hasta el);
+		-- en la siguiente pasada del loop se detecta al alcance y arranca el hold.
+		teleportTo(hrp, humanoid, pos)
 		return
 	end
 
@@ -3430,10 +3574,19 @@ RunService.Heartbeat:Connect(function(dt)
 	if dist <= CONFIG.ARRIVE_DISTANCE then
 		-- Ya esta al lado del NPC: quedarse quieto mientras siga vivo
 		stopInPlace(hrp, humanoid)
+		lastTravelTarget = currentTarget
 		return
 	end
 
-	moveToGoal(hrp, humanoid, goalPos)
+	-- Cambio de NPC (o primer objetivo): TP inmediato hasta el. Mismo
+	-- NPC que se alejo moviendose: vuelo normal (BodyVelocity) para
+	-- seguirlo sin teleports constantes.
+	if currentTarget ~= lastTravelTarget then
+		lastTravelTarget = currentTarget
+		teleportTo(hrp, humanoid, goalPos)
+	else
+		moveToGoal(hrp, humanoid, goalPos)
+	end
 end)
 
 -- ==================== GUI ====================
@@ -4170,6 +4323,27 @@ task.spawn(function()
 end)
 
 -- ==================== Keybinds ====================
+
+-- X = KILL SWITCH: destruye TODO el script por completo. Apaga el
+-- sistema, quita el BodyVelocity del personaje, elimina la GUI y
+-- destruye la instancia del script; al destruirlo, el motor cancela
+-- todos los threads (task.spawn/bucles) y desconecta todas las
+-- conexiones que este script creo. No hay vuelta atras sin rejoin.
+UserInputService.InputBegan:Connect(function(input, gameProcessed)
+	if gameProcessed then
+		return
+	end
+
+	if input.KeyCode == Enum.KeyCode.X then
+		enabled = false
+			destroyVelocity()
+			if screenGui then
+				screenGui:Destroy()
+			end
+		print("[NPCPath] Kill switch (X): script destruido por completo")
+		script:Destroy()
+	end
+end)
 
 UserInputService.InputBegan:Connect(function(input, gameProcessed)
 	if gameProcessed then
