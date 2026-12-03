@@ -3314,8 +3314,10 @@ RunService.Heartbeat:Connect(function(dt)
 	-- (drops del dungeon: gemas, huevos, etc.). Mientras haya algo ahi, se
 	-- ignoran NPCs, prompts y Nest. Se revisa cada frame porque los drops
 	-- pueden aparecer en cualquier momento.
-	-- NOTA: al elegir el mejor drop se limpia promptTarget y currentTarget
-	-- para que los estados de menor prioridad no interfieran.
+	-- NOTA: al elegir el mejor drop se limpia promptTarget, currentTarget
+	-- y lastTravelTarget. Limpiar lastTravelTarget fuerza que, al terminar
+	-- el pickup y volver al bloque NPC, el viaje hacia el NPC sea un TP
+	-- (currentTarget ~= lastTravelTarget) en vez de vuelo con BodyVelocity.
 	if autopickupEnabled then
 		local pickupFolder = workspace:FindFirstChild("DungeonPickups")
 		if pickupFolder and #pickupFolder:GetChildren() > 0 then
@@ -3344,6 +3346,7 @@ RunService.Heartbeat:Connect(function(dt)
 			if best then
 				promptTarget = nil
 				currentTarget = nil
+				lastTravelTarget = nil
 
 				if bestDist <= CONFIG.ARRIVE_DISTANCE then
 					-- Junto al pickup: esperar a que desaparezca del workspace
