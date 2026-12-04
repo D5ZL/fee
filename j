@@ -469,7 +469,7 @@ local function runAutoDungeonStart()
 	-- no importa, MoveTo lo resuelve solo). Ya esta dentro del pad a la
 	-- distancia perfecta: TODO acercamiento/entrada al pad usa esta
 	-- coordenada, nunca la geometria del pad.
-	local PAD_STOP = Vector3.new(-143.389, 641.24, 451.521)
+	local PAD_STOP = Vector3.new(-142.8, 641.24, 453.169)
 	-- GEOMETRIA REAL DEL PAD (logica de intrusos y escape): igual que en
 	-- NPCPathOld, la deteccion de intrusos, la ocupacion y el retreat
 	-- usan la posicion y el tamano reales del PadTrigger.
