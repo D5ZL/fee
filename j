@@ -1232,7 +1232,7 @@ local CONFIG = {
 		-- servidor envia "Rainbow" como si envia "Rainbow Neon".
 		{ maxLevel = math.huge, theme = "Rainbow", wave = 5 },
 	},
-	RESET_DELAY = 0.5,        -- segundos tras limpiar la wave antes de hacer
+	RESET_DELAY = 4,          -- segundos tras limpiar la wave antes de hacer
 	-- reset del personaje (BreakJoints)
 	RESET_COOLDOWN = 1,     -- segundos de cooldown tras el reset
 	-- para evitar el anti-cheat
