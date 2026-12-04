@@ -1214,10 +1214,19 @@ local CONFIG = {
 	CARRY_WAIT_TIMEOUT = 10,   -- segundos esperando aceptacion antes de
 	-- reintentar la solicitud de carry
 	CARRY_RETRY_DELAY = 3,      -- segundos minimos entre envios de request
-	-- Reset Character (al limpiar la wave 6 del mapa Neon)
-	RESET_THEME = "Neon",      -- tema/minimapa cuya wave dispara el reset
-	RESET_WAVE = 6,           -- numero de wave que dispara el reset
-	RESET_DELAY = 5,          -- segundos tras limpiar la wave antes de hacer
+	-- Reset Character (segun el nivel del jugador o de su pareja)
+	-- El nivel se lee UNA sola vez al inicio de la dungeon desde la
+	-- leaderboard nativa (leaderstats.Level). Si la pareja esta en el
+	-- servidor, manda el nivel MAS ALTO de los dos.
+	RESET_TIERS = {
+		-- nivel < 20k: reset al limpiar la wave 6 de City
+		{ maxLevel = 20000, theme = "City", wave = 6 },
+		-- nivel < 40k: reset al limpiar la wave 6 de Neon
+		{ maxLevel = 40000, theme = "Neon", wave = 6 },
+		-- nivel >= 40k: reset al limpiar la wave 5 de Rainbow Neon
+		{ maxLevel = math.huge, theme = "Rainbow Neon", wave = 5 },
+	},
+	RESET_DELAY = 0.5,        -- segundos tras limpiar la wave antes de hacer
 	-- reset del personaje (BreakJoints)
 	RESET_COOLDOWN = 1,     -- segundos de cooldown tras el reset
 	-- para evitar el anti-cheat
@@ -2296,20 +2305,26 @@ local function updateNest(hrpPos, now)
 	return nestState.activeNest
 end
 
--- ==================== Reset Character al limpiar la wave 6 de Neon ====================
+-- ==================== Reset Character segun nivel (leaderstats.Level) ====================
 -- SISTEMA VIEJO (NPCPathOld) PORTEADO: el sistema nuevo basado en el
 -- evento "break" nunca disparaba el reset pasada la ronda 6, asi que
 -- volvemos al disparador que SI funciona: la RECOMPENSA.
+-- SELECCION DE RONDA POR NIVEL (leido UNA sola vez al inicio, solo en
+-- dungeon, desde la leaderboard nativa leaderstats.Level):
+--  - nivel < 20k   -> reset al limpiar la wave 6 de City
+--  - nivel < 40k   -> reset al limpiar la wave 6 de Neon
+--  - nivel >= 40k  -> reset al limpiar la wave 5 de Rainbow Neon
+-- Si la PAREJA esta en el servidor, manda el nivel MAS ALTO de los dos:
+-- ambos miembros calculan lo mismo y se resetean en la misma ronda.
 -- FUNCIONA ESCUCHANDO AL DUNGEONREMOTE (el mismo RemoteEvent que alimenta
 -- la WaveBar de la GUI del dungeon):
 --  1. El servidor envia {t = "wave", theme = ..., wave = N, ...} cada vez
 --     que EMPIEZA una ronda.
---  2. Cuando llega una ronda cuyo tema CONTIENE "Neon" (coincidencia por
---     subcadena, como el sistema viejo) y cuyo numero es RESET_WAVE (6),
---     el sistema se ARMA a la espera del final.
+--  2. Cuando llega la ronda del tier elegido (coincidencia del tema por
+--     subcadena, como el sistema viejo) el sistema se ARMA.
 --  3. Al limpiar la ronda (ya no quedan mobs) el servidor envia la
 --     recompensa {t = "reward", ...}; al recibirla con el sistema armado
---     se espera RESET_DELAY (5) segundos y se ejecuta el RESET
+--     se espera RESET_DELAY (0.5) segundos y se ejecuta el RESET
 --     CHARACTER (BreakJoints), seguido de un cooldown de
 --     RESET_COOLDOWN (1) segundos para evitar el anti-cheat.
 --  4. Cada "wave" posterior re-evalua el armado (si la ronda armada no
@@ -2321,17 +2336,72 @@ end
 local autoResetEnabled = true
 
 local resetState = {
-	armed = false, -- true mientras la ronda 6 de Neon esta en curso
+	tier = nil,    -- tier activo {theme, wave} elegido por nivel al inicio
+	armed = false, -- true mientras la ronda del tier esta en curso
 	busy = false,  -- true mientras se ejecuta el reset + cooldown
 }
 
--- La ronda actual es la ronda de reset (tema por SUBCADENA como el
--- sistema viejo: un tema "Neon City" tambien cuenta; insensible a
--- mayusculas)
+-- Nivel de un jugador desde la leaderboard nativa (leaderstats.Level)
+local function getPlayerLevel(player)
+	local ls = player and player:FindFirstChild("leaderstats")
+	local level = ls and ls:FindFirstChild("Level")
+	if level then
+		return level.Value
+	end
+	return nil
+end
+
+-- Elige el tier de reset UNA sola vez al inicio (solo dungeon):
+--  - lee el nivel propio y el de la pareja (si esta en el servidor)
+--  - manda el nivel MAS ALTO de los dos
+--  - el tier es el primero cuyo maxLevel es MAYOR que ese nivel
+local function pickResetTier()
+	local myLevel = nil
+	local partnerLevel = nil
+	local deadline = os.clock() + 10
+	while os.clock() < deadline do
+		if myLevel == nil then
+			myLevel = getPlayerLevel(LocalPlayer)
+		end
+		-- La pareja puede entrar unos segundos despues: re-chequearla
+		-- durante la ventana de lectura (que sigue siendo solo al inicio)
+		local partner = getMyPartner()
+		if partner and partnerLevel == nil then
+			partnerLevel = getPlayerLevel(partner)
+		end
+		-- Seguir esperando solo si falta algun nivel por leer
+		if myLevel ~= nil and (partner == nil or partnerLevel ~= nil) then
+			break
+		end
+		task.wait(0.25)
+	end
+
+	local effectiveLevel = math.max(myLevel or 0, partnerLevel or 0)
+	for _, tier in ipairs(CONFIG.RESET_TIERS) do
+		if effectiveLevel < tier.maxLevel then
+			print(("[NPCPath] Reset por nivel: nivel efectivo %d (yo %s%s) -> ronda %d de %s")
+				:format(effectiveLevel,
+					tostring(myLevel),
+					partnerLevel and (" / pareja " .. tostring(partnerLevel)) or "",
+					tier.wave, tier.theme))
+			return tier
+		end
+	end
+	-- Nunca deberia llegar aqui (el ultimo tier tiene maxLevel infinito),
+	-- pero por seguridad se usa el ultimo tier
+	return CONFIG.RESET_TIERS[#CONFIG.RESET_TIERS]
+end
+
+-- La ronda actual es la ronda de reset del tier activo (tema por
+-- SUBCADENA como el sistema viejo; insensible a mayusculas)
 local function isResetWave(theme, wave)
-	return wave == CONFIG.RESET_WAVE
+	local tier = resetState.tier
+	if not tier then
+		return false
+	end
+	return wave == tier.wave
 		and string.find(string.lower(tostring(theme or "")),
-			string.lower(CONFIG.RESET_THEME), 1, true) ~= nil
+			string.lower(tier.theme), 1, true) ~= nil
 end
 
 -- Ejecuta el reset del personaje (mismo metodo que el boton de reset)
@@ -2365,8 +2435,12 @@ task.spawn(function()
 			task.wait(0.5)
 		end
 	end
+	-- El tier se elige UNA sola vez al inicio del script (nivel propio o
+	-- el mas alto de la pareja)
+	resetState.tier = pickResetTier()
+
 	print("[NPCPath] Reset por ronda conectado (sistema viejo, disparo por reward): ronda "
-		.. CONFIG.RESET_WAVE .. " de " .. CONFIG.RESET_THEME)
+		.. resetState.tier.wave .. " de " .. resetState.tier.theme)
 
 	remote.OnClientEvent:Connect(function(msg)
 		if inMainGame or type(msg) ~= "table" or not autoResetEnabled then
@@ -2374,7 +2448,7 @@ task.spawn(function()
 		end
 
 		if msg.t == "wave" then
-			-- ¿Empieza la ronda 6 de un mapa con "Neon" en el tema?
+			-- ¿Empieza la ronda del tier activo (segun nivel)?
 			local armedNow = isResetWave(msg.theme, msg.wave)
 			if armedNow then
 				if not resetState.armed and not resetState.busy then
@@ -2390,7 +2464,7 @@ task.spawn(function()
 		elseif msg.t == "reward" and resetState.armed and not resetState.busy then
 			-- Ronda limpiada y recompensa recibida: reset del personaje
 			print("[NPCPath] Recompensa recibida tras limpiar la ronda "
-				.. CONFIG.RESET_WAVE .. " de " .. CONFIG.RESET_THEME
+				.. resetState.tier.wave .. " de " .. resetState.tier.theme
 				.. ", reset del personaje en " .. CONFIG.RESET_DELAY .. "s")
 			task.spawn(doResetCharacter)
 		end
@@ -3049,8 +3123,8 @@ local function keepsCollision(part)
 		local anc = part.Parent
 		while anc and anc ~= workspace do
 			if anc.Name == "ToyRoom" then
-					return true
-				end
+				return true
+			end
 			anc = anc.Parent
 		end
 	end
@@ -3418,7 +3492,7 @@ RunService.Heartbeat:Connect(function(dt)
 	-- NOTA (holdingPrompt): evita lanzar dos activaciones del mismo prompt;
 	--   el prompt se libera (promptTarget = nil) solo cuando Triggered se
 	--   disparo o el prompt quedo deshabilitado; si no se resuelve, el hold
---   se reintenta tras 0.2s mientras el prompt siga activo.
+	--   se reintenta tras 0.2s mientras el prompt siga activo.
 	-- NOTA (collectedPrompts): el prompt resuelto se marca para no volver a
 	--   buscarlo en esta ronda; scanPrompts reinicia la tabla si todos los
 	--   prompts disponibles ya fueron recogidos.
@@ -4347,10 +4421,10 @@ UserInputService.InputBegan:Connect(function(input, gameProcessed)
 
 	if input.KeyCode == Enum.KeyCode.X then
 		enabled = false
-			destroyVelocity()
-			if screenGui then
-				screenGui:Destroy()
-			end
+		destroyVelocity()
+		if screenGui then
+			screenGui:Destroy()
+		end
 		print("[NPCPath] Kill switch (X): script destruido por completo")
 		script:Destroy()
 	end
