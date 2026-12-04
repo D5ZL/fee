@@ -2454,6 +2454,13 @@ task.spawn(function()
 		end
 
 		if msg.t == "wave" then
+			-- DEBUG: registrar el tema/wave EXACTO que envia el servidor
+			-- (verificar que el tier empareja con el nombre real del tema)
+			print("[NPCPath][Reset] Wave recibida: tema='" .. tostring(msg.theme)
+				.. "' wave=" .. tostring(msg.wave)
+				.. " (tier activo: '" .. tostring(resetState.tier and resetState.tier.theme)
+				.. "' wave " .. tostring(resetState.tier and resetState.tier.wave) .. ")")
+
 			-- ¿Empieza la ronda del tier activo (segun nivel)?
 			local armedNow = isResetWave(msg.theme, msg.wave)
 			if armedNow then
