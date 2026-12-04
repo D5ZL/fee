@@ -1223,8 +1223,14 @@ local CONFIG = {
 		{ maxLevel = 20000, theme = "City", wave = 6 },
 		-- nivel < 40k: reset al limpiar la wave 6 de Neon
 		{ maxLevel = 40000, theme = "Neon", wave = 6 },
-		-- nivel >= 40k: reset al limpiar la wave 5 de Rainbow Neon
-		{ maxLevel = math.huge, theme = "Rainbow Neon", wave = 5 },
+		-- nivel >= 40k: reset al limpiar la wave 5 de Rainbow (Neon)
+		-- NOTA: el tema se empareja por SUBCADENA dentro del tema que envia
+		-- el servidor (string.find(msg.theme, tier.theme)). El minimapa y el
+		-- atributo DungeonLighting se llaman "Rainbow" (sin "Neon"), asi que
+		-- usar "Rainbow Neon" como tier NUNCA emparejaba y el reset no se
+		-- disparaba para niveles >= 40k. Con "Rainbow" empareja tanto si el
+		-- servidor envia "Rainbow" como si envia "Rainbow Neon".
+		{ maxLevel = math.huge, theme = "Rainbow", wave = 5 },
 	},
 	RESET_DELAY = 0.5,        -- segundos tras limpiar la wave antes de hacer
 	-- reset del personaje (BreakJoints)
@@ -2313,7 +2319,7 @@ end
 -- dungeon, desde la leaderboard nativa leaderstats.Level):
 --  - nivel < 20k   -> reset al limpiar la wave 6 de City
 --  - nivel < 40k   -> reset al limpiar la wave 6 de Neon
---  - nivel >= 40k  -> reset al limpiar la wave 5 de Rainbow Neon
+--  - nivel >= 40k  -> reset al limpiar la wave 5 de Rainbow (Neon)
 -- Si la PAREJA esta en el servidor, manda el nivel MAS ALTO de los dos:
 -- ambos miembros calculan lo mismo y se resetean en la misma ronda.
 -- FUNCIONA ESCUCHANDO AL DUNGEONREMOTE (el mismo RemoteEvent que alimenta
