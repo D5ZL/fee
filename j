@@ -125,8 +125,10 @@ print("[NPCPath] Juego detectado: "
 --    auto-acepta; los demas miembros whitelist (otras parejas,
 --    independientes) se ignoran por completo en el flujo del MAIN
 local COUPLES = {
-	{ 3769041109, 3507490522 },
-	{ 11970258853, 5513010056 },
+	{ 3769041109, 5480564914 },
+	{ 3507490522, 3677074481 },
+	{ 5513010056, 3490843760 },
+	{ 11970258853, 5480458677 },
 	{ 12072293036, 12072225007 },
 }
 
