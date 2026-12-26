@@ -1372,6 +1372,15 @@ local function tryActivateAutoAttack()
 	icon:select()
 end
 
+-- MODO DISCRETO: apagar el AutoAttack de la topbar si esta activo
+local function tryDeactivateAutoAttack()
+	if not IconLib then return end
+	local icon = IconLib.getIcon("AutoAttack")
+	if icon and icon.isSelected then
+		icon:deselect()
+	end
+end
+
 task.spawn(function()
 	while true do
 		if autoAttackEnabled then
@@ -1381,7 +1390,15 @@ task.spawn(function()
 				-- Si es false (desactivado a mano, fallo, o muerte),
 				-- reactivarlo mientras el jugador viva y no este en arena.
 				local label = getAutoAttackStateLabel()
-				if label and not label.Visible then
+				-- MODO DISCRETO: con compania NO whitelist en la dungeon el
+				-- AutoAttack se APAGA y no se re-activa (atacar con compania
+				-- delataria el autofarm); se re-activa solo cuando el intruso
+				-- se vaya (discreetMode = false).
+				if discreetMode then
+					if label and label.Visible then
+						tryDeactivateAutoAttack()
+					end
+				elseif label and not label.Visible then
 					local char = LocalPlayer.Character
 					if isPlayerAlive()
 						and not char:FindFirstChild("InArena") then
@@ -1462,8 +1479,9 @@ end
 -- ==================== Movimiento discreto (helpers + watcher) ====================
 -- moveToGoal/stopInPlace: abstraccion del movimiento que usa el main loop.
 --  - MODO NORMAL: BodyVelocity flotando en linea recta (como siempre)
---  - MODO DISCRETO: Humanoid:MoveTo caminando (como AutoPad) y sin
---    BodyVelocity (se destruye para no flotar)
+--  - MODO DISCRETO: el main loop se detiene por completo (ver el bloque
+--    MODO DISCRETO del Heartbeat); el movimiento lo gestiona el loop
+--    dedicado que simula W/S con VirtualInputManager
 local function stopInPlace(hrp, humanoid)
 	if discreetMode then
 		destroyVelocity()
@@ -1495,6 +1513,55 @@ local function teleportTo(hrp, humanoid, pos)
 	stopInPlace(hrp, humanoid)
 	hrp.CFrame = CFrame.new(pos)
 end
+
+-- ==================== Movimiento discreto: simulacion W/S ====================
+-- Mientras el modo discreto este activo (intruso NO whitelist en la
+-- dungeon), el jugador NO va a por NPCs ni hace nada del autofarm:
+-- simplemente cae al suelo y se mueve como un humano real, alternando
+-- W (1 segundo) y S (1 segundo) en bucle hasta que el intruso se vaya.
+-- Las teclas se simulan con VirtualInputManager (mismo sistema que el
+-- sprint con Shift), asi que el movimiento es 100% igual al de un
+-- jugador real presionando esas teclas.
+task.spawn(function()
+	local vimOk, v = pcall(function()
+		return game:GetService("VirtualInputManager")
+	end)
+	if not vimOk or not v then
+		warn("[NPCPath] VirtualInputManager no disponible: W/S discreto no simulado")
+		return
+	end
+
+	local function holdKey(keyCode, duration)
+		v:SendKeyEvent(true, keyCode, false, game, 0)
+		local t0 = os.clock()
+		-- Esperar el segundo completo, pero salir antes si el modo discreto
+		-- se desactiva (el intruso se va) o el personaje muere
+		while os.clock() - t0 < duration do
+			if not discreetMode then break end
+			local char = LocalPlayer.Character
+			local hum = char and char:FindFirstChildOfClass("Humanoid")
+			if not hum or hum.Health <= 0 then break end
+			task.wait(0.1)
+		end
+		v:SendKeyEvent(false, keyCode, false, game, 0)
+	end
+
+	while true do
+		if discreetMode and enabled then
+			local char = LocalPlayer.Character
+			local hum = char and char:FindFirstChildOfClass("Humanoid")
+			if hum and hum.Health > 0 then
+				holdKey(Enum.KeyCode.W, 1)
+				if not discreetMode then continue end
+				holdKey(Enum.KeyCode.S, 1)
+			else
+				task.wait(0.5)
+			end
+		else
+			task.wait(0.5)
+		end
+	end
+end)
 
 -- Watcher de companeros: re-chequea cada 2s si sigue habiendo alguien mas
 -- en la dungeon y conmuta el modo discreto EN CALIENTE (sin reiniciar nada).
@@ -3299,6 +3366,18 @@ RunService.Heartbeat:Connect(function(dt)
 		hrp.CFrame = hrp.CFrame - Vector3.new(0, SAFETY_OFFSET_Y, 0)
 	end
 	safetyState.active = false
+
+	-- ==================== MODO DISCRETO: detener el autofarm ====================
+	-- Con compania NO whitelist en la dungeon el autofarm se detiene por
+	-- completo: no se va a por NPCs, prompts, pickups ni Nest. El jugador
+	-- cae al suelo y el loop discreto dedicado simula W (1s) / S (1s)
+	-- alternando hasta que el intruso se vaya (discreetMode = false).
+	if discreetMode then
+		destroyVelocity()
+		currentTarget = nil
+		promptTarget = nil
+		return
+	end
 
 	local now = os.clock()
 
