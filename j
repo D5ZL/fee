@@ -1670,8 +1670,8 @@ local function isNPCAlive(npc)
 end
 
 -- Offset vertical (studs en Y) segun el sufijo del nombre del NPC:
---   *Imperial Rex -> 8 studs por encima
---   *Rex          -> 10 studs por encima
+--   *Imperial Rex -> 5 studs por encima
+--   *Rex          -> 7 studs por encima
 --   *Raptor       -> 6 studs por encima
 --   *Carno / *Spino -> 7 studs por encima
 --   resto         -> 0 (ir al centro normal del NPC)
