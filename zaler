@@ -1192,13 +1192,19 @@ local CONFIG = {
 	-- buscando un Model con HumanoidRootPart
 	NEST_VERTICAL_OFFSET = 10,  -- studs en Y por encima del Nest a los que
 	-- se coloca el jugador
-	-- Ciclo de ataque con Q (bajar -> golpear -> subir): el script pulsa
-	-- la tecla Q (ataque) cada 0.6s (cooldown del ataque): 0.1s en el
-	-- suelo junto al NPC (la Q se pulsa al entrar en la fase) y 0.5s a
-	-- 30 studs sobre el NPC mientras dura el cooldown
-	ATTACK_PRE_TIME = 0.1,   -- segundos en el suelo ANTES de pulsar Q
-	ATTACK_POST_TIME = 0.1,  -- segundos en el suelo TRAS pulsar Q (el golpe conecta aqui)
-	ATTACK_AIR_TIME = 0.4,   -- segundos a 30 studs sobre el NPC (cooldown del ataque)
+	-- Ciclo de ataque con Q (bajar -> golpear -> subir): el objetivo es
+	-- estar en el suelo el MENOR tiempo posible (dodge de los NPC a 30
+	-- studs) y que el ciclo completo coincida con el cooldown del ataque
+	-- (0.6s). La Q se pulsa (tap, SIN mantener: el juego no lo necesita)
+	-- en el PRIMER frame de la fase de suelo; el personaje se queda en el
+	-- suelo SOLO el ATTACK_GROUND_TIME, lo justo para que el golpe CONECTE
+	-- (el ataque tiene wind-up: si sube antes, el golpe sale en el aire
+	-- y no da) y luego sube durante el resto del cooldown
+	ATTACK_GROUND_TIME = 0.25, -- segundos en el suelo: el wind-up del golpe.
+	-- Lo JUSTO para que conecte: si los golpes no conectan, subir a 0.3;
+	-- si conecta y quieres aun menos tiempo en el suelo, bajar a 0.2
+	ATTACK_AIR_TIME = 0.35,  -- segundos a 30 studs sobre el NPC (dodge):
+	-- junto con ATTACK_GROUND_TIME suma el cooldown de 0.6s
 	ATTACK_CYCLE_HEIGHT = 30,   -- studs por encima del NPC en la fase aerea
 	-- Auto Carry (solicitar carry al amigo seleccionado en la UI)
 	CARRY_HEIGHT = 30,          -- studs por encima del amigo donde se coloca
@@ -2972,12 +2978,13 @@ end)
 -- la tecla Q (la tecla de ataque del juego) via VirtualInputManager.
 -- Al controlar nosotros el golpe, la sincronizacion es EXACTA por
 -- construccion (no hay que detectar nada):
---  - fase "down": teleport al suelo junto al NPC + pulsar Q -> el
---    golpe sale con el jugador en el suelo (0.1s)
---  - fase "up": teleport a ATTACK_CYCLE_HEIGHT (30) studs sobre el
---    NPC mientras el ataque esta en cooldown (0.5s)
---  - el ciclo completo dura 0.6s (el cooldown del ataque), asi que
---    cada Q sale justo al terminar el cooldown anterior
+--  - fase "ground": teleport al suelo junto al NPC + tap de Q EN EL
+--    PRIMER FRAME -> permanece en el suelo SOLO el wind-up del golpe
+--    (ATTACK_GROUND_TIME): lo justo para que conecte, nada mas
+--  - fase "up": teleport a ATTACK_CYCLE_HEIGHT (30) studs sobre el NPC
+--    (dodge de los NPC) durante el RESTO del cooldown
+--  - el ciclo completo dura 0.6s (el cooldown del ataque): la siguiente
+--    Q sale justo al terminar el cooldown anterior
 --
 -- MUERTE DEL JUGADOR: si el humanoide muere, el ciclo se desengancha
 -- (cycleConditions exige Health > 0) y se resetea. Al respawnear
@@ -2989,7 +2996,7 @@ end)
 
 local attackCycle = {
 	engaged = false, -- true mientras el ciclo controla la posicion del jugador
-	phase = nil,     -- "pre" (suelo, espera) | "attack" (suelo, Q pulsada) | "up" (aire) | nil
+	phase = nil,     -- "ground" (suelo, tap de Q al inicio) | "up" (aire) | nil
 	phaseEnd = 0,    -- timestamp del fin de la fase actual
 	qDownSent = false, -- true cuando la Q ya se pulso
 	qUpSent = false,   -- true cuando la Q ya se solto
@@ -3012,24 +3019,23 @@ end
 local function runAttackCycle(hrp, humanoid, npcRoot)
 	local now = os.clock()
 
-	if attackCycle.phase == "pre" then
-		-- En el suelo junto al NPC, esperando para pulsar Q
+	if attackCycle.phase == "ground" then
+		-- En el suelo junto al NPC: tap de Q en el PRIMER frame de la fase
+		-- (el juego no necesita mantener pulsado) y el personaje se queda
+		-- en el suelo SOLO el wind-up del golpe (ATTACK_GROUND_TIME): lo
+		-- justo para que conecte y sube de inmediato (dodge)
 		teleportTo(hrp, humanoid, npcRoot.Position)
-		if now >= attackCycle.phaseEnd then
-			-- Pulsar Q: el golpe sale con el jugador en el suelo
-			attackCycle.phase = "attack"
-			attackCycle.phaseEnd = now + CONFIG.ATTACK_POST_TIME
+
+		-- Tap de Q: pulsar en el primer frame, soltar en el siguiente
+		if not attackCycle.qDownSent then
 			attackCycle.qDownSent = true
 			attackCycle.qUpSent = false
 			pressAttackKey(true)
-		end
-	elseif attackCycle.phase == "attack" then
-		-- Q pulsada: soltarla y quedarse en el suelo mientras conecta
-		teleportTo(hrp, humanoid, npcRoot.Position)
-		if attackCycle.qDownSent and not attackCycle.qUpSent then
+		elseif not attackCycle.qUpSent then
 			attackCycle.qUpSent = true
 			pressAttackKey(false)
 		end
+
 		if now >= attackCycle.phaseEnd then
 			-- Subir: empieza el cooldown del ataque
 			attackCycle.phase = "up"
@@ -3042,9 +3048,9 @@ local function runAttackCycle(hrp, humanoid, npcRoot)
 		teleportTo(hrp, humanoid, npcRoot.Position
 			+ Vector3.new(0, CONFIG.ATTACK_CYCLE_HEIGHT, 0))
 		if now >= attackCycle.phaseEnd then
-			-- Bajar: empieza la espera previa a la siguiente Q
-			attackCycle.phase = "pre"
-			attackCycle.phaseEnd = now + CONFIG.ATTACK_PRE_TIME
+			-- Bajar: empieza la fase de suelo de la siguiente Q
+			attackCycle.phase = "ground"
+			attackCycle.phaseEnd = now + CONFIG.ATTACK_GROUND_TIME
 			attackCycle.qDownSent = false
 			attackCycle.qUpSent = false
 			teleportTo(hrp, humanoid, npcRoot.Position)
@@ -3364,7 +3370,20 @@ RunService.Heartbeat:Connect(function(dt)
 			local nestGoal = nestRoot.Position + Vector3.new(0, CONFIG.NEST_VERTICAL_OFFSET, 0)
 			local nestDist = (nestGoal - hrp.Position).Magnitude
 			if nestDist <= CONFIG.ARRIVE_DISTANCE then
-				stopInPlace(hrp, humanoid)
+				-- Al alcance del Nest: atacarlo con el MISMO ciclo de Q que los
+				-- NPCs (antes solo se quedaba flotando a +10 studs y el Nest
+				-- solo recibia el auto skill, sin ningun golpe de Q)
+				if autoAttackEnabled and humanoid.Health > 0 then
+					if attackCycle.phase == nil then
+						attackCycle.phase = "ground"
+						attackCycle.phaseEnd = os.clock() + CONFIG.ATTACK_GROUND_TIME
+						attackCycle.qDownSent = false
+						attackCycle.qUpSent = false
+					end
+					runAttackCycle(hrp, humanoid, nestRoot)
+				else
+					stopInPlace(hrp, humanoid)
+				end
 			else
 				moveToGoal(hrp, humanoid, nestGoal)
 			end
@@ -3513,9 +3532,10 @@ RunService.Heartbeat:Connect(function(dt)
 	if cycleConditions and (attackCycle.engaged or dist <= CONFIG.ARRIVE_DISTANCE) then
 		attackCycle.engaged = true
 		if attackCycle.phase == nil then
-			-- Primer enganche: arrancar en el suelo, en la espera previa a la Q
-			attackCycle.phase = "pre"
-			attackCycle.phaseEnd = os.clock() + CONFIG.ATTACK_PRE_TIME
+			-- Primer enganche: arrancar en el suelo (la Q se pulsa en el
+			-- primer frame de la fase, ver runAttackCycle)
+			attackCycle.phase = "ground"
+			attackCycle.phaseEnd = os.clock() + CONFIG.ATTACK_GROUND_TIME
 			attackCycle.qDownSent = false
 			attackCycle.qUpSent = false
 		end
@@ -3523,7 +3543,12 @@ RunService.Heartbeat:Connect(function(dt)
 		lastTravelTarget = currentTarget
 		return
 	elseif attackCycle.engaged and not cycleConditions then
-		-- Murio el jugador, entro el modo discreto o toggle off: desenganchar
+		-- Murio el jugador, entro el modo discreto o toggle off: desenganchar.
+		-- Soltar Q si quedo pulsada (p.ej. si el ciclo se congelo a mitad
+		-- de la fase de suelo por un bloque de mayor prioridad)
+		if attackCycle.qDownSent and not attackCycle.qUpSent then
+			pressAttackKey(false)
+		end
 		attackCycle.engaged = false
 		attackCycle.phase = nil
 		attackCycle.qDownSent = false
