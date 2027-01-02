@@ -1670,8 +1670,8 @@ local function isNPCAlive(npc)
 end
 
 -- Offset vertical (studs en Y) segun el sufijo del nombre del NPC:
---   *Imperial Rex -> 3 studs por encima
---   *Rex          -> 5 studs por encima
+--   *Imperial Rex -> 8 studs por encima
+--   *Rex          -> 10 studs por encima
 --   *Raptor       -> 6 studs por encima
 --   *Carno / *Spino -> 7 studs por encima
 --   resto         -> 0 (ir al centro normal del NPC)
@@ -1684,16 +1684,16 @@ local function getNPCVerticalOffset(npc)
 	end
 	local name = string.lower(npc.Name)
 	if string.match(name, "imperial rex$") then
-		return 0
+		return 5
 	elseif string.match(name, "rex$") then
-		return 1
+		return 6
 	elseif string.match(name, "raptor$") then
 		return 3
 	elseif string.match(name, "carno$")
 		or string.match(name, "spino$") then
 		return 3
 	end
-	return -3
+	return 0
 end
 
 -- True si el NPC esta por debajo del % de vida configurado
