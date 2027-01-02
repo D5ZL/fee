@@ -1695,7 +1695,7 @@ local function getNPCVerticalOffset(npc)
 		or string.match(name, "spino$") then
 		return -11
 	end
-	return -15
+	return -12
 end
 
 local function isNPCLowHealth(npc)
@@ -3462,6 +3462,44 @@ RunService.Heartbeat:Connect(function(dt)
 		teleportTo(hrp, humanoid, goalPos)
 	else
 		moveToGoal(hrp, humanoid, goalPos)
+	end
+end)
+
+-- ==================== Hitbox Enlarger (solo cliente) ====================
+-- Agranda la hitbox de los NPCs de workspace.NPC LOCALMENTE (el cambio
+-- vive solo en este cliente, no se replica al servidor). Como el
+-- HumanoidRootPart de los NPCs es una parte invisible, agrandarlo no
+-- altera el aspecto visual del NPC: solo su area de impacto local.
+-- Aplica a los NPCs existentes y a los que spawneen despues.
+local HITBOX_SCALE = 2 -- multiplicador de tamano de la hitbox (2 = el doble)
+
+local function enlargeNPCHitbox(npc)
+	if not (npc and npc:IsA("Model") and npc.Parent) then return end
+	local root = npc:FindFirstChild("HumanoidRootPart")
+		or npc.PrimaryPart
+	if not root or not root:IsA("BasePart") then return end
+	if root:GetAttribute("ClientHitboxEnlarged") then return end
+	root:SetAttribute("ClientHitboxEnlarged", true)
+	root.Size = root.Size * HITBOX_SCALE
+end
+
+task.spawn(function()
+	while true do
+		if not inMainGame then
+			local folder = workspace:FindFirstChild("NPC")
+			if folder then
+				for _, npc in ipairs(folder:GetChildren()) do
+					enlargeNPCHitbox(npc)
+				end
+				folder.ChildAdded:Connect(function(npc)
+					-- dejar que el modelo se construya antes de tocarlo
+					task.delay(0.5, function()
+						enlargeNPCHitbox(npc)
+					end)
+				end)
+			end
+		end
+		task.wait(1)
 	end
 end)
 
