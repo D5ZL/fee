@@ -1192,10 +1192,10 @@ local CONFIG = {
 	-- buscando un Model con HumanoidRootPart
 	NEST_VERTICAL_OFFSET = 10,  -- studs en Y por encima del Nest a los que
 	-- se coloca el jugador
-	-- Ciclo de ataque (bajar -> atacar -> subir): el ataque del juego es
-	-- cada 0.6s, asi que el jugador pasa 0.1s en el suelo junto al NPC
-	-- (ventana en la que el golpe sale) y 0.5s a 30 studs sobre el NPC
-	-- (mientras el ataque esta en cooldown), bajando inmediatamente
+	-- Ciclo de ataque con Q (bajar -> golpear -> subir): el script pulsa
+	-- la tecla Q (ataque) cada 0.6s (cooldown del ataque): 0.1s en el
+	-- suelo junto al NPC (la Q se pulsa al entrar en la fase) y 0.5s a
+	-- 30 studs sobre el NPC mientras dura el cooldown
 	ATTACK_GROUND_TIME = 0.1,   -- segundos en el suelo junto al NPC (ventana de golpe)
 	ATTACK_AIR_TIME = 0.5,      -- segundos suspendido sobre el NPC (cooldown del ataque)
 	ATTACK_CYCLE_HEIGHT = 30,   -- studs por encima del NPC en la fase aerea
@@ -1373,24 +1373,27 @@ task.spawn(function()
 	while true do
 		if autoAttackEnabled then
 			pcall(function()
-				-- Check SIEMPRE cada 5 segundos: el auto attack esta
-				-- activo solo si AutoAttackState.Visible es true.
-				-- Si es false (desactivado a mano, fallo, o muerte),
-				-- reactivarlo mientras el jugador viva y no este en arena.
+				-- Check cada 5 segundos usando el label AutoAttackState
+				-- (el indicador REAL del estado del autoattack).
 				local label = getAutoAttackStateLabel()
-				-- MODO DISCRETO: con compania NO whitelist en la dungeon el
-				-- AutoAttack se APAGA y no se re-activa (atacar con compania
-				-- delataria el autofarm); se re-activa solo cuando el intruso
-				-- se vaya (discreetMode = false).
 				if discreetMode then
+					-- MODO DISCRETO (intruso presente): el ataque lo lleva
+					-- el AutoAttack real del juego (funcion legitima de la
+					-- topbar, sin teleports delatadores ni ciclo con Q).
+					-- Mantenerlo ENCENDIDO mientras el jugador viva.
+					if label and not label.Visible then
+						local char = LocalPlayer.Character
+						if isPlayerAlive()
+							and not char:FindFirstChild("InArena") then
+							tryActivateAutoAttack()
+						end
+					end
+				else
+					-- MODO NORMAL: el ataque lo lleva el ciclo con la tecla
+					-- Q. El AutoAttack debe quedar APAGADO para que no
+					-- lance golpes fuera del control del ciclo.
 					if label and label.Visible then
 						tryDeactivateAutoAttack()
-					end
-				elseif label and not label.Visible then
-					local char = LocalPlayer.Character
-					if isPlayerAlive()
-						and not char:FindFirstChild("InArena") then
-						tryActivateAutoAttack()
 					end
 				end
 			end)
@@ -2963,42 +2966,43 @@ task.spawn(function()
 	end
 end)
 
--- ==================== Ciclo de ataque (bajar -> atacar -> subir) ====================
--- OBJETIVO: sincronizar la posicion del jugador con el ritmo de ataque
--- del autoattack (el juego ataca cada 0.6s) para que NINGUN golpe falle:
---  - 0.1s en el suelo junto al NPC -> ventana en la que el golpe sale
---  - 0.5s a ATTACK_CYCLE_HEIGHT (30) studs por encima del NPC -> mientras
---    el ataque esta en cooldown, a salvo
---  - al terminar la fase aerea baja INMEDIATAMENTE (teleport directo)
+-- ==================== Ciclo de ataque con tecla Q (bajar -> golpear -> subir) ====================
+-- OBJETIVO: en MODO NORMAL el ataque lo lanza el propio script pulsando
+-- la tecla Q (la tecla de ataque del juego) via VirtualInputManager.
+-- Al controlar nosotros el golpe, la sincronizacion es EXACTA por
+-- construccion (no hay que detectar nada):
+--  - fase "down": teleport al suelo junto al NPC + pulsar Q -> el
+--    golpe sale con el jugador en el suelo (0.1s)
+--  - fase "up": teleport a ATTACK_CYCLE_HEIGHT (30) studs sobre el
+--    NPC mientras el ataque esta en cooldown (0.5s)
+--  - el ciclo completo dura 0.6s (el cooldown del ataque), asi que
+--    cada Q sale justo al terminar el cooldown anterior
 --
--- DETECCION DE ACTIVACION: se vigila el label AutoAttackState de
--- CenterNotification (el indicador REAL del autoattack, igual que la
--- seccion Auto Attack). En el instante en que pasa a visible (el
--- autoattack se activo: al arrancar o tras un respawn, porque al morir
--- el juego lo apaga), el ciclo se REINICIA en fase "down": asi el
--- ritmo del ciclo queda alineado con el timer de ataque del juego
--- (ambos arrancan a la vez y son de 0.6s, por lo que cada ventana de
--- 0.1s en el suelo coincide con un golpe).
+-- MUERTE DEL JUGADOR: si el humanoide muere, el ciclo se desengancha
+-- (cycleConditions exige Health > 0) y se resetea. Al respawnear
+-- vuelve a engancharse solo al llegar al NPC. Sin bloqueos de hilo.
 --
--- MUERTE: al morir, el label desaparece -> el ciclo se desengancha y
--- se apaga. Al respawnear, el bucle de Auto Attack lo reactiva en
--- unos segundos -> el watcher detecta el flanco de activacion y
--- vuelve a arrancar el ciclo sincronizado. No hace falta nada mas.
---
--- MODO DISCRETO: el ciclo NO corre (subir y bajar delate el autofarm);
--- solo aplica al modo normal.
+-- MODO DISCRETO (intruso presente): el ciclo NO corre. El ataque lo
+-- mantiene el AutoAttack real de la topbar (ver seccion Auto Attack),
+-- sin subir 30 studs ni teleports delatadores.
 
 local attackCycle = {
 	engaged = false, -- true mientras el ciclo controla la posicion del jugador
 	phase = nil,     -- "down" (en el suelo) | "up" (suspendido) | nil
 	phaseEnd = 0,    -- timestamp del fin de la fase actual
-	lastHealth = nil, -- vida del NPC en el frame anterior (detectar golpes)
+	qDownSent = false, -- true cuando la Q ya se pulso en esta fase "down"
+	qUpSent = false,   -- true cuando la Q ya se solto en esta fase "down"
 }
 
--- El autoattack esta activo de verdad (label visible)
-local function isAutoAttackReallyActive()
-	local label = getAutoAttackStateLabel()
-	return label ~= nil and label.Visible
+-- Pulsar/soltar la tecla Q (ataque del juego) via VirtualInputManager,
+-- mismo sistema que el sprint con Shift.
+local function pressAttackKey(isDown)
+	local okVim, v = pcall(function()
+		return game:GetService("VirtualInputManager")
+	end)
+	if okVim and v then
+		v:SendKeyEvent(isDown, Enum.KeyCode.Q, false, game, 0)
+	end
 end
 
 -- Ejecuta un paso del ciclo (llamado desde el bloque NPC del main loop
@@ -3006,30 +3010,28 @@ end
 -- la posicion se recalcula desde su raiz en cada fase.
 local function runAttackCycle(hrp, humanoid, npcRoot)
 	local now = os.clock()
-	-- AUTO-SINCRONIZACION: si la vida del NPC acaba de bajar, un golpe
-	-- ACABA de salir -> el siguiente sera en 0.6s. Recalibrar: subir YA
-	-- 0.5s y bajar justo antes del siguiente golpe. Corrige el desfase
-	-- de la deteccion por label (que llega ~0.1s tarde).
-	local npcModel = npcRoot.Parent
-	local npcHum = npcModel and npcModel:FindFirstChildOfClass("Humanoid")
-	if npcHum and attackCycle.lastHealth and npcHum.Health < attackCycle.lastHealth then
-		attackCycle.phase = "up"
-		attackCycle.phaseEnd = now + CONFIG.ATTACK_AIR_TIME
-		teleportTo(hrp, humanoid, npcRoot.Position
-			+ Vector3.new(0, CONFIG.ATTACK_CYCLE_HEIGHT, 0))
-		attackCycle.lastHealth = npcHum.Health
-		return
-	end
-	if npcHum then
-		attackCycle.lastHealth = npcHum.Health
-	end
 
 	if attackCycle.phase == "down" then
-		-- En el suelo junto al NPC: ventana en la que el golpe sale
+		-- En el suelo junto al NPC: pulsar Q en cuanto entra la fase
+		-- (el golpe sale YA, con el jugador en el suelo)
 		teleportTo(hrp, humanoid, npcRoot.Position)
+		if not attackCycle.qDownSent then
+			attackCycle.qDownSent = true
+			pressAttackKey(true)
+		elseif not attackCycle.qUpSent then
+			attackCycle.qUpSent = true
+			pressAttackKey(false)
+		end
 		if now >= attackCycle.phaseEnd then
+			-- Soltar Q por si quedo pulsada y subir
+			if attackCycle.qDownSent and not attackCycle.qUpSent then
+				attackCycle.qUpSent = true
+				pressAttackKey(false)
+			end
 			attackCycle.phase = "up"
 			attackCycle.phaseEnd = now + CONFIG.ATTACK_AIR_TIME
+			attackCycle.qDownSent = false
+			attackCycle.qUpSent = false
 			teleportTo(hrp, humanoid, npcRoot.Position
 				+ Vector3.new(0, CONFIG.ATTACK_CYCLE_HEIGHT, 0))
 		end
@@ -3038,31 +3040,15 @@ local function runAttackCycle(hrp, humanoid, npcRoot)
 		teleportTo(hrp, humanoid, npcRoot.Position
 			+ Vector3.new(0, CONFIG.ATTACK_CYCLE_HEIGHT, 0))
 		if now >= attackCycle.phaseEnd then
-			-- Bajar INMEDIATAMENTE: la siguiente ventana de golpe empieza ya
+			-- Bajar INMEDIATAMENTE: la Q de este golpe sale al instante
 			attackCycle.phase = "down"
 			attackCycle.phaseEnd = now + CONFIG.ATTACK_GROUND_TIME
+			attackCycle.qDownSent = false
+			attackCycle.qUpSent = false
 			teleportTo(hrp, humanoid, npcRoot.Position)
 		end
 	end
 end
-
--- Watcher de activacion: detecta el flanco false->true del label y
--- reinicia el ciclo en fase "down" para sincronizarlo con el timer de
--- ataque del juego (que tambien arranca desde cero en ese instante)
-task.spawn(function()
-	local wasActive = false
-	while true do
-		task.wait(0.05)
-		local isActive = isAutoAttackReallyActive()
-		if isActive and not wasActive then
-			attackCycle.phase = "down"
-			attackCycle.phaseEnd = os.clock() + CONFIG.ATTACK_GROUND_TIME
-			attackCycle.engaged = false
-			print("[NPCPath] AutoAttack activado: ciclo de ataque sincronizado (0.1s suelo / 0.5s arriba)")
-		end
-		wasActive = isActive
-	end
-end)
 
 -- ==================== Main Loop ====================
 -- Corre en cada Heartbeat mientras enabled == true. El orden de los bloques
@@ -3513,31 +3499,33 @@ RunService.Heartbeat:Connect(function(dt)
 
 	local dist = (goalPos - hrp.Position).Magnitude
 
-	-- ==================== Ciclo de ataque (bajar -> atacar -> subir) ====================
-	-- Con el Auto Attack activo de verdad (label visible) y en modo
-	-- normal, el ciclo toma el control de la posicion junto al NPC:
-	-- 0.1s en el suelo / 0.5s a 30 studs, bajando inmediatamente.
-	-- Se engancha al llegar al NPC (dist <= ARRIVE_DISTANCE) y se
-	-- mantiene hasta que el autoattack se apague (muerte, toggle) o
-	-- entre el modo discreto.
+	-- ==================== Ciclo de ataque con Q (bajar -> golpear -> subir) ====================
+	-- En modo normal (sin intrusos) y con el toggle activo, el ciclo toma
+	-- el control: baja al lado del NPC, pulsa Q (golpe), sube 30 studs
+	-- durante el cooldown y repite cada 0.6s. Se engancha al llegar al
+	-- NPC (dist <= ARRIVE_DISTANCE) y se mantiene mientras el jugador
+	-- viva y no entre el modo discreto.
 	local cycleConditions = not discreetMode
 		and autoAttackEnabled
-		and isAutoAttackReallyActive()
+		and humanoid.Health > 0
 	if cycleConditions and (attackCycle.engaged or dist <= CONFIG.ARRIVE_DISTANCE) then
 		attackCycle.engaged = true
 		if attackCycle.phase == nil then
-			-- Primer enganche sin flanco de activacion previo: arrancar
-			-- en el suelo (ventana de golpe)
+			-- Primer enganche: arrancar en el suelo (la Q sale al instante)
 			attackCycle.phase = "down"
 			attackCycle.phaseEnd = os.clock() + CONFIG.ATTACK_GROUND_TIME
+			attackCycle.qDownSent = false
+			attackCycle.qUpSent = false
 		end
 		runAttackCycle(hrp, humanoid, targetRoot)
 		lastTravelTarget = currentTarget
 		return
 	elseif attackCycle.engaged and not cycleConditions then
-		-- El autoattack se apago o entro el modo discreto: desenganchar
+		-- Murio el jugador, entro el modo discreto o toggle off: desenganchar
 		attackCycle.engaged = false
 		attackCycle.phase = nil
+		attackCycle.qDownSent = false
+		attackCycle.qUpSent = false
 	end
 
 	if dist <= CONFIG.ARRIVE_DISTANCE then
