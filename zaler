@@ -1196,8 +1196,8 @@ local CONFIG = {
 	-- la tecla Q (ataque) cada 0.6s (cooldown del ataque): 0.1s en el
 	-- suelo junto al NPC (la Q se pulsa al entrar en la fase) y 0.5s a
 	-- 30 studs sobre el NPC mientras dura el cooldown
-	ATTACK_GROUND_TIME = 0.1,   -- segundos en el suelo junto al NPC (ventana de golpe)
-	ATTACK_AIR_TIME = 0.5,      -- segundos suspendido sobre el NPC (cooldown del ataque)
+	ATTACK_GROUND_TIME = 0.3,   -- segundos en el suelo junto al NPC (ventana de golpe)
+	ATTACK_AIR_TIME = 0.3,      -- segundos suspendido sobre el NPC (cooldown del ataque)
 	ATTACK_CYCLE_HEIGHT = 30,   -- studs por encima del NPC en la fase aerea
 	-- Auto Carry (solicitar carry al amigo seleccionado en la UI)
 	CARRY_HEIGHT = 30,          -- studs por encima del amigo donde se coloca
