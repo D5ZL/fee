@@ -1684,16 +1684,16 @@ local function getNPCVerticalOffset(npc)
 	end
 	local name = string.lower(npc.Name)
 	if string.match(name, "imperial rex$") then
-		return 2
+		return 0
 	elseif string.match(name, "rex$") then
-		return 3
+		return 1
 	elseif string.match(name, "raptor$") then
 		return 3
 	elseif string.match(name, "carno$")
 		or string.match(name, "spino$") then
-		return -3
+		return 3
 	end
-	return 0
+	return -3
 end
 
 -- True si el NPC esta por debajo del % de vida configurado
