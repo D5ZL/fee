@@ -2992,6 +2992,7 @@ local attackCycle = {
 	engaged = false, -- true mientras el ciclo controla la posicion del jugador
 	phase = nil,     -- "down" (en el suelo) | "up" (suspendido) | nil
 	phaseEnd = 0,    -- timestamp del fin de la fase actual
+	lastHealth = nil, -- vida del NPC en el frame anterior (detectar golpes)
 }
 
 -- El autoattack esta activo de verdad (label visible)
@@ -3005,6 +3006,23 @@ end
 -- la posicion se recalcula desde su raiz en cada fase.
 local function runAttackCycle(hrp, humanoid, npcRoot)
 	local now = os.clock()
+	-- AUTO-SINCRONIZACION: si la vida del NPC acaba de bajar, un golpe
+	-- ACABA de salir -> el siguiente sera en 0.6s. Recalibrar: subir YA
+	-- 0.5s y bajar justo antes del siguiente golpe. Corrige el desfase
+	-- de la deteccion por label (que llega ~0.1s tarde).
+	local npcModel = npcRoot.Parent
+	local npcHum = npcModel and npcModel:FindFirstChildOfClass("Humanoid")
+	if npcHum and attackCycle.lastHealth and npcHum.Health < attackCycle.lastHealth then
+		attackCycle.phase = "up"
+		attackCycle.phaseEnd = now + CONFIG.ATTACK_AIR_TIME
+		teleportTo(hrp, humanoid, npcRoot.Position
+			+ Vector3.new(0, CONFIG.ATTACK_CYCLE_HEIGHT, 0))
+		attackCycle.lastHealth = npcHum.Health
+		return
+	end
+	if npcHum then
+		attackCycle.lastHealth = npcHum.Health
+	end
 
 	if attackCycle.phase == "down" then
 		-- En el suelo junto al NPC: ventana en la que el golpe sale
