@@ -3799,6 +3799,151 @@ screenGui.ResetOnSpawn = false
 screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 screenGui.Parent = LocalPlayer:WaitForChild("PlayerGui")
 
+-- ==================== GUI TEMPORAL: calibracion de offsets Y ====================
+-- Frame aparte para ajustar en vivo la posicion Y por tipo de NPC.
+-- Al confirmar, imprime los valores exactos en el output para poder
+-- copiarlos al codigo. TEMPORAL: eliminar esta seccion al terminar.
+local OFFSET_KEYS = {
+	{ key = "imperialrex", label = "Imperial Rex" },
+	{ key = "rex", label = "Rex" },
+	{ key = "raptor", label = "Raptor" },
+	{ key = "carno", label = "Carno" },
+	{ key = "spino", label = "Spino" },
+}
+
+local offsetFrame = Instance.new("Frame")
+offsetFrame.Name = "OffsetFrame"
+offsetFrame.Size = UDim2.new(0, 200, 0, 250)
+offsetFrame.Position = UDim2.new(0.02, 230, 0.15, 0)
+offsetFrame.BackgroundColor3 = Color3.fromRGB(28, 28, 34)
+offsetFrame.BorderSizePixel = 0
+offsetFrame.Parent = screenGui
+
+local offsetFrameCorner = Instance.new("UICorner")
+offsetFrameCorner.CornerRadius = UDim.new(0, 10)
+offsetFrameCorner.Parent = offsetFrame
+
+local offsetFrameStroke = Instance.new("UIStroke")
+offsetFrameStroke.Color = Color3.fromRGB(55, 55, 65)
+offsetFrameStroke.Thickness = 1
+offsetFrameStroke.Parent = offsetFrame
+
+local offsetTitle = Instance.new("TextLabel")
+offsetTitle.Size = UDim2.new(1, 0, 0, 28)
+offsetTitle.BackgroundColor3 = Color3.fromRGB(38, 38, 48)
+offsetTitle.BorderSizePixel = 0
+offsetTitle.Text = "Offsets Y (temporal)"
+offsetTitle.TextColor3 = Color3.fromRGB(255, 255, 255)
+offsetTitle.Font = Enum.Font.GothamBold
+offsetTitle.TextSize = 13
+offsetTitle.Parent = offsetFrame
+
+local offsetTitleCorner = Instance.new("UICorner")
+offsetTitleCorner.CornerRadius = UDim.new(0, 10)
+offsetTitleCorner.Parent = offsetTitle
+
+local offsetTitleFix = Instance.new("Frame")
+offsetTitleFix.Size = UDim2.new(1, 0, 0, 10)
+offsetTitleFix.Position = UDim2.new(0, 0, 1, -10)
+offsetTitleFix.BackgroundColor3 = Color3.fromRGB(38, 38, 48)
+offsetTitleFix.BorderSizePixel = 0
+offsetTitleFix.Parent = offsetTitle
+
+local offsetBoxes = {}
+for i, info in ipairs(OFFSET_KEYS) do
+	local row = Instance.new("Frame")
+	row.Size = UDim2.new(1, -20, 0, 26)
+	row.Position = UDim2.new(0, 10, 0, 32 + (i - 1) * 30)
+	row.BackgroundTransparency = 1
+	row.Parent = offsetFrame
+
+	local rowLabel = Instance.new("TextLabel")
+	rowLabel.Size = UDim2.new(0.55, 0, 1, 0)
+	rowLabel.BackgroundTransparency = 1
+	rowLabel.Text = info.label
+	rowLabel.TextColor3 = Color3.fromRGB(220, 220, 225)
+	rowLabel.Font = Enum.Font.Gotham
+	rowLabel.TextSize = 12
+	rowLabel.TextXAlignment = Enum.TextXAlignment.Left
+	rowLabel.Parent = row
+
+	local box = Instance.new("TextBox")
+	box.Size = UDim2.new(0.4, 0, 0, 24)
+	box.Position = UDim2.new(0.6, 0, 0, 1)
+	box.BackgroundColor3 = Color3.fromRGB(45, 45, 55)
+	box.BorderSizePixel = 0
+	box.Text = tostring(VERTICAL_OFFSETS[info.key])
+	box.PlaceholderText = "Y"
+	box.TextColor3 = Color3.fromRGB(255, 255, 255)
+	box.Font = Enum.Font.Gotham
+	box.TextSize = 12
+	box.ClearTextOnFocus = false
+	box.Parent = row
+
+	local boxCorner = Instance.new("UICorner")
+	boxCorner.CornerRadius = UDim.new(0, 5)
+	boxCorner.Parent = box
+
+	offsetBoxes[info.key] = box
+end
+
+local offsetFeedback = Instance.new("TextLabel")
+offsetFeedback.Size = UDim2.new(1, -20, 0, 16)
+offsetFeedback.Position = UDim2.new(0, 10, 0, 184)
+offsetFeedback.BackgroundTransparency = 1
+offsetFeedback.Text = ""
+offsetFeedback.TextColor3 = Color3.fromRGB(120, 200, 120)
+offsetFeedback.Font = Enum.Font.Gotham
+offsetFeedback.TextSize = 11
+offsetFeedback.Parent = offsetFrame
+
+local offsetConfirmBtn = Instance.new("TextButton")
+offsetConfirmBtn.Size = UDim2.new(1, -20, 0, 30)
+offsetConfirmBtn.Position = UDim2.new(0, 10, 0, 208)
+offsetConfirmBtn.BackgroundColor3 = Color3.fromRGB(60, 130, 200)
+offsetConfirmBtn.BorderSizePixel = 0
+offsetConfirmBtn.Text = "Confirmar"
+offsetConfirmBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+offsetConfirmBtn.Font = Enum.Font.GothamBold
+offsetConfirmBtn.TextSize = 13
+offsetConfirmBtn.Parent = offsetFrame
+
+local offsetConfirmCorner = Instance.new("UICorner")
+offsetConfirmCorner.CornerRadius = UDim.new(0, 8)
+offsetConfirmCorner.Parent = offsetConfirmBtn
+
+offsetConfirmBtn.MouseButton1Click:Connect(function()
+	local applied = {}
+	local invalid = nil
+	for _, info in ipairs(OFFSET_KEYS) do
+		local value = tonumber(offsetBoxes[info.key].Text)
+		if value == nil then
+			invalid = info.label
+			break
+		end
+		applied[info.key] = value
+	end
+	if invalid then
+		offsetFeedback.Text = "Valor invalido en: " .. invalid
+		offsetFeedback.TextColor3 = Color3.fromRGB(200, 90, 90)
+		return
+	end
+	for key, value in pairs(applied) do
+		VERTICAL_OFFSETS[key] = value
+	end
+	offsetFeedback.Text = "Guardado"
+	offsetFeedback.TextColor3 = Color3.fromRGB(120, 200, 120)
+	print(string.format(
+		"[OffsetsY] imperialrex=%s rex=%s raptor=%s carno=%s spino=%s",
+		VERTICAL_OFFSETS.imperialrex,
+		VERTICAL_OFFSETS.rex,
+		VERTICAL_OFFSETS.raptor,
+		VERTICAL_OFFSETS.carno,
+		VERTICAL_OFFSETS.spino
+	))
+end)
+-- ==================== FIN GUI TEMPORAL ====================
+
 local panel = Instance.new("Frame")
 panel.Name = "Panel"
 panel.Size = UDim2.new(0, 220, 0, 402)
