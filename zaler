@@ -30,7 +30,7 @@
 	                          (via el RemoteEvent Cast del sistema de skills)
 	 - Estado .............. gestion del BodyVelocity (crear/destruir/congelar)
 	 - NPC Helpers ......... utilidades para encontrar y validar NPCs
-	 - Auto Recoger ........ - Auto Recoger ........ escaneo y activacion de ProximityPrompts
+	 - Auto Recoger ........ escaneo y activacion de ProximityPrompts
 	 - Detector de Areas .. localiza al jugador dentro de DungeonMap.<Mapa>.Areas
 	 - Progresion .......... al resolver todos los prompts, va al centro del
 	                          siguiente area UNA sola vez
@@ -73,18 +73,9 @@ local ok, vim = pcall(function()
 	return game:GetService("VirtualInputManager")
 end)
 if ok and vim then
-	-- NOTA: SendKeyEvent puede fallar por capability (RobloxScript) en
-	-- algunos clientes: se protege con pcall para que el script SIGA
-	-- ejecutandose y la GUI se cree igualmente.
-	local keyOk = pcall(function()
-		vim:SendKeyEvent(true, Enum.KeyCode.LeftShift, false, game, 0)
-		vim:SendKeyEvent(false, Enum.KeyCode.LeftShift, false, game, 0)
-	end)
-	if keyOk then
-		print("[NPCPath] Shift pulsado al INSTANTE (sprint activado)")
-	else
-		warn("[NPCPath] SendKeyEvent bloqueado por capability: sprint no pulsado, el script continua")
-	end
+	vim:SendKeyEvent(true, Enum.KeyCode.LeftShift, false, game, 0)
+	vim:SendKeyEvent(false, Enum.KeyCode.LeftShift, false, game, 0)
+	print("[NPCPath] Shift pulsado al INSTANTE (sprint activado)")
 else
 	warn("[NPCPath] VirtualInputManager no disponible: Shift (sprint) no pulsado")
 end
@@ -1201,6 +1192,13 @@ local CONFIG = {
 	-- buscando un Model con HumanoidRootPart
 	NEST_VERTICAL_OFFSET = 10,  -- studs en Y por encima del Nest a los que
 	-- se coloca el jugador
+	-- Ciclo de ataque (bajar -> atacar -> subir): el ataque del juego es
+	-- cada 0.6s, asi que el jugador pasa 0.1s en el suelo junto al NPC
+	-- (ventana en la que el golpe sale) y 0.5s a 30 studs sobre el NPC
+	-- (mientras el ataque esta en cooldown), bajando inmediatamente
+	ATTACK_GROUND_TIME = 0.1,   -- segundos en el suelo junto al NPC (ventana de golpe)
+	ATTACK_AIR_TIME = 0.5,      -- segundos suspendido sobre el NPC (cooldown del ataque)
+	ATTACK_CYCLE_HEIGHT = 30,   -- studs por encima del NPC en la fase aerea
 	-- Auto Carry (solicitar carry al amigo seleccionado en la UI)
 	CARRY_HEIGHT = 30,          -- studs por encima del amigo donde se coloca
 	-- el jugador antes de pedir el carry
@@ -1315,100 +1313,89 @@ RunService.Heartbeat:Connect(function()
 	end
 end)
 
--- ==================== Auto Attack (directo por remote) ====================
--- OBJETIVO: atacar directamente a los NPCs disparando el RemoteEvent de
--- ataque del juego (jdskhfsIIIllliiIIIdchgdIiIIIlIlIli, el mismo canal que
--- usa el AutoAttack nativo del juego), SIN depender del boton de la
--- topbar ni de su label de estado.
+-- ==================== Auto Attack (TopbarPlus) ====================
+-- OBJETIVO: mantener activo el sistema "Auto Attack" del juego, cuyo boton
+-- vive en la topbar (libreria Icon de ReplicatedStorage, aka TopbarPlus).
 --
--- PROBLEMA QUE RESUELVE: el sistema anterior mantenia activo el icono
--- "AutoAttack" de la topbar y verificaba su estado con el label
--- AutoAttackState de CenterNotification. Ese estado se desincronizaba
--- (el juego desactivaba el auto attack internamente, el jugador moria, o
--- el icono quedaba marcado sin que el ataque corriera de verdad) y el
--- jugador se quedaba largos ratos sin atacar. Disparando el remote
--- directamente NO hay estado que desincronizar: cada tick ataca SI O SI
--- mientras haya un objetivo vivo en rango.
+-- PROBLEMA QUE RESUELVE: el estado del icono (icon.isSelected) NO es fuente
+-- de verdad (puede desincronizarse: el juego puede desactivar el auto attack
+-- internamente, el jugador puede morir, o el icono puede quedar marcado sin
+-- que el ataque este corriendo). Por eso se usa el label AutoAttackState de
+-- CenterNotification como indicador REAL:
+--   Visible == true  -> auto attack activo de verdad
+--   Visible == false -> desactivado (a mano, por fallo o por muerte)
 --
--- RITMO: el cooldown real de ataque del juego es 0.6s; el bucle dispara
--- cada ATTACK_COOLDOWN segundos al NPC vivo mas cercano de workspace.NPC
--- dentro de ATTACK_RANGE studs (mismo criterio de prioridad que el auto
--- path: rematar primero a los que estan con <= 20% de vida).
-local ATTACK_RANGE = 30     -- studs: distancia maxima al NPC para atacarlo
-local ATTACK_COOLDOWN = 0.6 -- segundos: cooldown real de ataque del juego
-
--- RemoteEvent de ataque del juego (buscado perezosamente, nunca bloquea)
-local function getAttackRemote()
-	return game:GetService("ReplicatedStorage"):FindFirstChild("jdskhfsIIIllliiIIIdchgdIiIIIlIlIli")
+-- FLUJO: cada 5 segundos, si el label no esta visible y el jugador vive y no
+-- esta en arena, se re-intenta la activacion con deselect + select (esto
+-- fuerza a que el evento "selected" del juego se re-dispare).
+local function getAutoAttackStateLabel()
+	-- Busca PlayerGui.CenterNotification.AutoAttackState.
+	-- Usa FindFirstChild (nunca WaitForChild) para no bloquear el hilo.
+	local playerGui = LocalPlayer:FindFirstChild("PlayerGui")
+	if not playerGui then return nil end
+	local center = playerGui:FindFirstChild("CenterNotification")
+	if not center then return nil end
+	return center:FindFirstChild("AutoAttackState")
 end
 
--- Humanoid del NPC vivo mas cercano dentro de ATTACK_RANGE (prioriza
--- rematar a los de vida baja, mismo criterio que el auto path).
--- NOTA: devuelve el HUMANOID (no el Model) porque es lo que espera el
--- remote de ataque del juego: FireServer(humanoid, damage)
-local function findAttackTarget(hrpPos)
-	local folder = workspace:FindFirstChild("NPC")
-	if not folder then
-		return nil
-	end
-
-	local bestLow = nil
-	local bestLowDist = ATTACK_RANGE
-	local best = nil
-	local bestDist = ATTACK_RANGE
-
-	for _, npc in ipairs(folder:GetChildren()) do
-		if npc:IsA("Model") and npc.Parent then
-			local hum = npc:FindFirstChildOfClass("Humanoid")
-			local root = npc:FindFirstChild("HumanoidRootPart")
-				or npc.PrimaryPart
-				or npc:FindFirstChildWhichIsA("BasePart", true)
-			if hum and hum.Health > 0 and root then
-				local dist = (root.Position - hrpPos).Magnitude
-				local low = hum.MaxHealth > 0
-					and hum.Health / hum.MaxHealth <= CONFIG.LOW_HEALTH_THRESHOLD
-				if low then
-					if dist < bestLowDist then
-						bestLowDist = dist
-						bestLow = hum
-					end
-				elseif dist < bestDist then
-					bestDist = dist
-					best = hum
-				end
-			end
-		end
-	end
-
-	-- Priorizar rematar al de vida baja mas cercano
-	return bestLow or best
+local function isPlayerAlive()
+	local char = LocalPlayer.Character
+	if not char then return false end
+	local hum = char:FindFirstChildOfClass("Humanoid")
+	return hum ~= nil and hum.Health > 0
 end
 
--- Bucle de ataque: dispara el remote al objetivo cada cooldown mientras
--- el auto attack este activo, el jugador viva, no este en arena y no haya
--- compania hostil (MODO DISCRETO: atacar con intrusos dentro delataria el
--- autofarm, igual que antes con el icono de la topbar).
+local function tryActivateAutoAttack()
+	if not IconLib then return end
+	local icon = IconLib.getIcon("AutoAttack")
+	if not icon then return end
+
+	-- Si el icono dice seleccionado pero el label real no esta
+	-- visible, hay una desincronizacion: forzar deselect + select
+	-- para que el evento "selected" del juego se re-dispare
+	if icon.isSelected then
+		icon:deselect()
+		task.wait(0.1)
+	end
+	icon:select()
+end
+
+-- MODO DISCRETO: apagar el AutoAttack de la topbar si esta activo
+local function tryDeactivateAutoAttack()
+	if not IconLib then return end
+	local icon = IconLib.getIcon("AutoAttack")
+	if icon and icon.isSelected then
+		icon:deselect()
+	end
+end
+
 task.spawn(function()
 	while true do
-		if autoAttackEnabled and not discreetMode and not inMainGame then
+		if autoAttackEnabled then
 			pcall(function()
-				local char = LocalPlayer.Character
-				if not char or not char.Parent then return end
-				local hum = char:FindFirstChildOfClass("Humanoid")
-				local hrp = char:FindFirstChild("HumanoidRootPart")
-				if hum and hum.Health > 0 and hrp
-					and not char:FindFirstChild("InArena") then
-					local target = findAttackTarget(hrp.Position)
-					if target then
-						local remote = getAttackRemote()
-						if remote then
-							remote:FireServer(target, 1)
-						end
+				-- Check SIEMPRE cada 5 segundos: el auto attack esta
+				-- activo solo si AutoAttackState.Visible es true.
+				-- Si es false (desactivado a mano, fallo, o muerte),
+				-- reactivarlo mientras el jugador viva y no este en arena.
+				local label = getAutoAttackStateLabel()
+				-- MODO DISCRETO: con compania NO whitelist en la dungeon el
+				-- AutoAttack se APAGA y no se re-activa (atacar con compania
+				-- delataria el autofarm); se re-activa solo cuando el intruso
+				-- se vaya (discreetMode = false).
+				if discreetMode then
+					if label and label.Visible then
+						tryDeactivateAutoAttack()
+					end
+				elseif label and not label.Visible then
+					local char = LocalPlayer.Character
+					if isPlayerAlive()
+						and not char:FindFirstChild("InArena") then
+						tryActivateAutoAttack()
 					end
 				end
 			end)
 		end
-		task.wait(ATTACK_COOLDOWN)
+		task.wait(5)
 	end
 end)
 
@@ -1670,34 +1657,13 @@ local function isNPCAlive(npc)
 	return getNPCRoot(npc) ~= nil
 end
 
--- Offset vertical (studs en Y) segun el sufijo del nombre del NPC.
--- NEGATIVO = por DEBAJO del NPC:
---   *Imperial Rex -> 8 studs por debajo
---   *Rex          -> 10 studs por debajo
---   *Raptor       -> 6 studs por debajo
---   *Carno / *Spino -> 7 studs por debajo
---   resto         -> 4 studs por debajo
--- La comparacion es insensible a mayusculas (p.ej. "Adventuraptor"
--- termina en "raptor" y cuenta como Raptor). Imperial Rex se comprueba
--- ANTES que Rex porque ambos terminan en "rex".
+-- Offset vertical del NPC: siempre 0 (el jugador va al centro del NPC;
+-- la altura la gestiona el ciclo de ataque, no el objetivo)
 local function getNPCVerticalOffset(npc)
-	if not npc then
-		return 0
-	end
-	local name = string.lower(npc.Name)
-	if string.match(name, "imperial rex$") then
-		return -12
-	elseif string.match(name, "rex$") then
-		return -14
-	elseif string.match(name, "raptor$") then
-		return -10		
-	elseif string.match(name, "carno$")
-		or string.match(name, "spino$") then
-		return -11
-	end
-	return -12
+	return 0
 end
 
+-- True si el NPC esta por debajo del % de vida configurado
 local function isNPCLowHealth(npc)
 	local hum = npc and npc:FindFirstChildOfClass("Humanoid")
 	if not hum or hum.MaxHealth <= 0 then
@@ -2997,6 +2963,89 @@ task.spawn(function()
 	end
 end)
 
+-- ==================== Ciclo de ataque (bajar -> atacar -> subir) ====================
+-- OBJETIVO: sincronizar la posicion del jugador con el ritmo de ataque
+-- del autoattack (el juego ataca cada 0.6s) para que NINGUN golpe falle:
+--  - 0.1s en el suelo junto al NPC -> ventana en la que el golpe sale
+--  - 0.5s a ATTACK_CYCLE_HEIGHT (30) studs por encima del NPC -> mientras
+--    el ataque esta en cooldown, a salvo
+--  - al terminar la fase aerea baja INMEDIATAMENTE (teleport directo)
+--
+-- DETECCION DE ACTIVACION: se vigila el label AutoAttackState de
+-- CenterNotification (el indicador REAL del autoattack, igual que la
+-- seccion Auto Attack). En el instante en que pasa a visible (el
+-- autoattack se activo: al arrancar o tras un respawn, porque al morir
+-- el juego lo apaga), el ciclo se REINICIA en fase "down": asi el
+-- ritmo del ciclo queda alineado con el timer de ataque del juego
+-- (ambos arrancan a la vez y son de 0.6s, por lo que cada ventana de
+-- 0.1s en el suelo coincide con un golpe).
+--
+-- MUERTE: al morir, el label desaparece -> el ciclo se desengancha y
+-- se apaga. Al respawnear, el bucle de Auto Attack lo reactiva en
+-- unos segundos -> el watcher detecta el flanco de activacion y
+-- vuelve a arrancar el ciclo sincronizado. No hace falta nada mas.
+--
+-- MODO DISCRETO: el ciclo NO corre (subir y bajar delate el autofarm);
+-- solo aplica al modo normal.
+
+local attackCycle = {
+	engaged = false, -- true mientras el ciclo controla la posicion del jugador
+	phase = nil,     -- "down" (en el suelo) | "up" (suspendido) | nil
+	phaseEnd = 0,    -- timestamp del fin de la fase actual
+}
+
+-- El autoattack esta activo de verdad (label visible)
+local function isAutoAttackReallyActive()
+	local label = getAutoAttackStateLabel()
+	return label ~= nil and label.Visible
+end
+
+-- Ejecuta un paso del ciclo (llamado desde el bloque NPC del main loop
+-- en cada Heartbeat mientras este enganchado). El NPC puede moverse:
+-- la posicion se recalcula desde su raiz en cada fase.
+local function runAttackCycle(hrp, humanoid, npcRoot)
+	local now = os.clock()
+
+	if attackCycle.phase == "down" then
+		-- En el suelo junto al NPC: ventana en la que el golpe sale
+		teleportTo(hrp, humanoid, npcRoot.Position)
+		if now >= attackCycle.phaseEnd then
+			attackCycle.phase = "up"
+			attackCycle.phaseEnd = now + CONFIG.ATTACK_AIR_TIME
+			teleportTo(hrp, humanoid, npcRoot.Position
+				+ Vector3.new(0, CONFIG.ATTACK_CYCLE_HEIGHT, 0))
+		end
+	else
+		-- Suspendido sobre el NPC mientras el ataque esta en cooldown
+		teleportTo(hrp, humanoid, npcRoot.Position
+			+ Vector3.new(0, CONFIG.ATTACK_CYCLE_HEIGHT, 0))
+		if now >= attackCycle.phaseEnd then
+			-- Bajar INMEDIATAMENTE: la siguiente ventana de golpe empieza ya
+			attackCycle.phase = "down"
+			attackCycle.phaseEnd = now + CONFIG.ATTACK_GROUND_TIME
+			teleportTo(hrp, humanoid, npcRoot.Position)
+		end
+	end
+end
+
+-- Watcher de activacion: detecta el flanco false->true del label y
+-- reinicia el ciclo en fase "down" para sincronizarlo con el timer de
+-- ataque del juego (que tambien arranca desde cero en ese instante)
+task.spawn(function()
+	local wasActive = false
+	while true do
+		task.wait(0.05)
+		local isActive = isAutoAttackReallyActive()
+		if isActive and not wasActive then
+			attackCycle.phase = "down"
+			attackCycle.phaseEnd = os.clock() + CONFIG.ATTACK_GROUND_TIME
+			attackCycle.engaged = false
+			print("[NPCPath] AutoAttack activado: ciclo de ataque sincronizado (0.1s suelo / 0.5s arriba)")
+		end
+		wasActive = isActive
+	end
+end)
+
 -- ==================== Main Loop ====================
 -- Corre en cada Heartbeat mientras enabled == true. El orden de los bloques
 -- dentro ES el orden de prioridad (ver encabezado del script):
@@ -3129,7 +3178,7 @@ RunService.Heartbeat:Connect(function(dt)
 
 	local now = os.clock()
 
-	-- ==================== Auto Carry ====================	-- ==================== Auto Carry ====================
+	-- ==================== Auto Carry ====================
 	-- Prioridad sobre pickups, prompts y NPCs SOLO mientras el amigo NO
 	-- esta siendo cargado (fases moving/waiting). Una vez el carry es
 	-- exitoso, este bloque cede el control: el flujo continua EXACTAMENTE
@@ -3388,7 +3437,7 @@ RunService.Heartbeat:Connect(function(dt)
 		return
 	end
 
-	-- Revalidar objetivo NPC:	-- Revalidar objetivo NPC: si el target murio, buscar el siguiente mas cercano.
+	-- Revalidar objetivo NPC: si el target murio, buscar el siguiente mas cercano.
 	-- NOTA (anti-salto): si el objetivo actual sigue vivo y no hay nadie con
 	-- vida baja, NO se cambia de objetivo (evita ir saltando entre NPCs
 	-- equidistantes cada SCAN_INTERVAL).
@@ -3440,12 +3489,38 @@ RunService.Heartbeat:Connect(function(dt)
 		return
 	end
 
-	-- Punto de destino: centro del NPC + offset vertical segun su
-	-- nombre (Rex +15, Raptor/Carno/Spino +10, resto 0)
+	-- Punto de destino: centro del NPC (offset vertical siempre 0)
 	local goalPos = targetRoot.Position
 		+ Vector3.new(0, getNPCVerticalOffset(currentTarget), 0)
 
 	local dist = (goalPos - hrp.Position).Magnitude
+
+	-- ==================== Ciclo de ataque (bajar -> atacar -> subir) ====================
+	-- Con el Auto Attack activo de verdad (label visible) y en modo
+	-- normal, el ciclo toma el control de la posicion junto al NPC:
+	-- 0.1s en el suelo / 0.5s a 30 studs, bajando inmediatamente.
+	-- Se engancha al llegar al NPC (dist <= ARRIVE_DISTANCE) y se
+	-- mantiene hasta que el autoattack se apague (muerte, toggle) o
+	-- entre el modo discreto.
+	local cycleConditions = not discreetMode
+		and autoAttackEnabled
+		and isAutoAttackReallyActive()
+	if cycleConditions and (attackCycle.engaged or dist <= CONFIG.ARRIVE_DISTANCE) then
+		attackCycle.engaged = true
+		if attackCycle.phase == nil then
+			-- Primer enganche sin flanco de activacion previo: arrancar
+			-- en el suelo (ventana de golpe)
+			attackCycle.phase = "down"
+			attackCycle.phaseEnd = os.clock() + CONFIG.ATTACK_GROUND_TIME
+		end
+		runAttackCycle(hrp, humanoid, targetRoot)
+		lastTravelTarget = currentTarget
+		return
+	elseif attackCycle.engaged and not cycleConditions then
+		-- El autoattack se apago o entro el modo discreto: desenganchar
+		attackCycle.engaged = false
+		attackCycle.phase = nil
+	end
 
 	if dist <= CONFIG.ARRIVE_DISTANCE then
 		-- Ya esta al lado del NPC: quedarse quieto mientras siga vivo
@@ -3462,44 +3537,6 @@ RunService.Heartbeat:Connect(function(dt)
 		teleportTo(hrp, humanoid, goalPos)
 	else
 		moveToGoal(hrp, humanoid, goalPos)
-	end
-end)
-
--- ==================== Hitbox Enlarger (solo cliente) ====================
--- Agranda la hitbox de los NPCs de workspace.NPC LOCALMENTE (el cambio
--- vive solo en este cliente, no se replica al servidor). Como el
--- HumanoidRootPart de los NPCs es una parte invisible, agrandarlo no
--- altera el aspecto visual del NPC: solo su area de impacto local.
--- Aplica a los NPCs existentes y a los que spawneen despues.
-local HITBOX_SCALE = 2 -- multiplicador de tamano de la hitbox (2 = el doble)
-
-local function enlargeNPCHitbox(npc)
-	if not (npc and npc:IsA("Model") and npc.Parent) then return end
-	local root = npc:FindFirstChild("HumanoidRootPart")
-		or npc.PrimaryPart
-	if not root or not root:IsA("BasePart") then return end
-	if root:GetAttribute("ClientHitboxEnlarged") then return end
-	root:SetAttribute("ClientHitboxEnlarged", true)
-	root.Size = root.Size * HITBOX_SCALE
-end
-
-task.spawn(function()
-	while true do
-		if not inMainGame then
-			local folder = workspace:FindFirstChild("NPC")
-			if folder then
-				for _, npc in ipairs(folder:GetChildren()) do
-					enlargeNPCHitbox(npc)
-				end
-				folder.ChildAdded:Connect(function(npc)
-					-- dejar que el modelo se construya antes de tocarlo
-					task.delay(0.5, function()
-						enlargeNPCHitbox(npc)
-					end)
-				end)
-			end
-		end
-		task.wait(1)
 	end
 end)
 
@@ -4012,8 +4049,10 @@ atkBtn.MouseButton1Click:Connect(function()
 	autoAttackEnabled = not autoAttackEnabled
 	setAutoAttackVisual(autoAttackEnabled)
 
-	-- El bucle de ataque directo lee autoAttackEnabled en cada tick:
-	-- no hay icono de topbar que forzar, el cambio es inmediato
+	-- Al desactivar, no forzar mas el icono (queda como este)
+	if autoAttackEnabled then
+		pcall(tryActivateAutoAttack)
+	end
 end)
 
 -- Auto Reset toggle (reset al limpiar la wave 6 del mapa Neon)
@@ -4050,6 +4089,259 @@ resetCorner.Parent = resetBtn
 local resetKnob = Instance.new("Frame")
 resetKnob.Size = UDim2.new(0.4, 0, 0.8, 0)
 resetKnob.Position = UDim2.new(0.05, 0, 0.1, 0)
+resetKnob.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+resetKnob.BorderSizePixel = 0
+resetKnob.Parent = resetBtn
+
+local resetKnobCorner = Instance.new("UICorner")
+resetKnobCorner.CornerRadius = UDim.new(1, 0)
+resetKnobCorner.Parent = resetKnob
+
+local function setResetVisual(on)
+	resetBtn.BackgroundColor3 = on
+		and Color3.fromRGB(75, 195, 115)
+		or Color3.fromRGB(55, 55, 62)
+	resetKnob.Position = on
+		and UDim2.new(0.55, 0, 0.1, 0)
+		or UDim2.new(0.05, 0, 0.1, 0)
+end
+
+setResetVisual(autoResetEnabled)
+
+resetBtn.MouseButton1Click:Connect(function()
+	autoResetEnabled = not autoResetEnabled
+	setResetVisual(autoResetEnabled)
+end)
+
+-- Auto Carry toggle + lista de amigos (ScrollingFrame)
+local carryRow = Instance.new("Frame")
+carryRow.Name = "CarryRow"
+carryRow.Size = UDim2.new(1, -20, 0, 28)
+carryRow.Position = UDim2.new(0, 10, 0, 272)
+carryRow.BackgroundTransparency = 1
+carryRow.Parent = content
+
+local carryLabel = Instance.new("TextLabel")
+carryLabel.Size = UDim2.new(0.7, 0, 1, 0)
+carryLabel.BackgroundTransparency = 1
+carryLabel.Text = "Auto Carry"
+carryLabel.TextColor3 = Color3.fromRGB(220, 220, 225)
+carryLabel.Font = Enum.Font.Gotham
+carryLabel.TextSize = 13
+carryLabel.TextXAlignment = Enum.TextXAlignment.Left
+carryLabel.Parent = carryRow
+
+local carryBtn = Instance.new("TextButton")
+carryBtn.Name = "Toggle"
+carryBtn.Size = UDim2.new(0.24, 0, 0.7, 0)
+carryBtn.Position = UDim2.new(0.74, 0, 0.15, 0)
+carryBtn.BackgroundColor3 = Color3.fromRGB(55, 55, 62)
+carryBtn.Text = ""
+carryBtn.AutoButtonColor = false
+carryBtn.Parent = carryRow
+
+local carryCorner = Instance.new("UICorner")
+carryCorner.CornerRadius = UDim.new(1, 0)
+carryCorner.Parent = carryBtn
+
+local carryKnob = Instance.new("Frame")
+carryKnob.Size = UDim2.new(0.4, 0, 0.8, 0)
+carryKnob.Position = UDim2.new(0.05, 0, 0.1, 0)
+carryKnob.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+carryKnob.BorderSizePixel = 0
+carryKnob.Parent = carryBtn
+
+local carryKnobCorner = Instance.new("UICorner")
+carryKnobCorner.CornerRadius = UDim.new(1, 0)
+carryKnobCorner.Parent = carryKnob
+
+local function setCarryVisual(on)
+	carryBtn.BackgroundColor3 = on
+		and Color3.fromRGB(75, 195, 115)
+		or Color3.fromRGB(55, 55, 62)
+	carryKnob.Position = on
+		and UDim2.new(0.55, 0, 0.1, 0)
+		or UDim2.new(0.05, 0, 0.1, 0)
+end
+
+setCarryVisual(autoCarryEnabled)
+
+carryBtn.MouseButton1Click:Connect(function()
+	autoCarryEnabled = not autoCarryEnabled
+	setCarryVisual(autoCarryEnabled)
+
+	if not autoCarryEnabled then
+		carryState.phase = "idle"
+	end
+end)
+
+-- Lista de jugadores: clic en un nombre = seleccionar/deseleccionar amigo
+local carryList = Instance.new("ScrollingFrame")
+carryList.Name = "CarryList"
+carryList.Size = UDim2.new(1, -20, 0, 92)
+carryList.Position = UDim2.new(0, 10, 0, 302)
+carryList.BackgroundColor3 = Color3.fromRGB(34, 34, 40)
+carryList.BorderSizePixel = 0
+carryList.ScrollBarThickness = 4
+carryList.CanvasSize = UDim2.new(0, 0, 0, 0)
+carryList.AutomaticCanvasSize = Enum.AutomaticSize.Y
+carryList.Parent = content
+
+local listCorner = Instance.new("UICorner")
+listCorner.CornerRadius = UDim.new(0, 6)
+listCorner.Parent = carryList
+
+local listLayout = Instance.new("UIListLayout")
+listLayout.Padding = UDim.new(0, 2)
+listLayout.SortOrder = Enum.SortOrder.LayoutOrder
+listLayout.Parent = carryList
+
+local function refreshCarryList()
+	for _, child in ipairs(carryList:GetChildren()) do
+		if child:IsA("TextButton") then
+			child:Destroy()
+		end
+	end
+
+	local order = 0
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if plr ~= LocalPlayer then
+			order = order + 1
+
+			local btn = Instance.new("TextButton")
+			btn.Name = "Friend_" .. plr.Name
+			btn.Size = UDim2.new(1, -8, 0, 22)
+			btn.BackgroundColor3 = (plr == carryFriend)
+				and Color3.fromRGB(75, 195, 115)
+				or Color3.fromRGB(45, 45, 52)
+			btn.Text = "  " .. plr.Name
+			btn.TextColor3 = Color3.fromRGB(230, 230, 235)
+			btn.Font = Enum.Font.Gotham
+			btn.TextSize = 12
+			btn.TextXAlignment = Enum.TextXAlignment.Left
+			btn.AutoButtonColor = false
+			btn.LayoutOrder = order
+			btn.Parent = carryList
+
+			local corner = Instance.new("UICorner")
+			corner.CornerRadius = UDim.new(0, 4)
+			corner.Parent = btn
+
+			btn.MouseButton1Click:Connect(function()
+				if carryFriend == plr then
+					carryFriend = nil -- clic de nuevo = deseleccionar
+				else
+					carryFriend = plr
+					carryState.phase = "moving"
+				end
+				refreshCarryList()
+			end)
+		end
+	end
+end
+
+-- Refresco de la lista cada 2s (jugadores que entran/salen)
+task.spawn(function()
+	while true do
+		if screenGui.Parent then
+			refreshCarryList()
+		else
+			break
+		end
+		task.wait(2)
+	end
+end)
+
+-- Actualizar el status periodicamente para mostrar el objetivo actual
+local statusConn
+task.spawn(function()
+	while true do
+		if screenGui.Parent then
+			if enabled then
+				updateStatus()
+			end
+		else
+			break
+		end
+		task.wait(0.5)
+	end
+end)
+
+-- ==================== Keybinds ====================
+
+-- X = KILL SWITCH: destruye TODO el script por completo. Apaga el
+-- sistema, quita el BodyVelocity del personaje, elimina la GUI y
+-- destruye la instancia del script; al destruirlo, el motor cancela
+-- todos los threads (task.spawn/bucles) y desconecta todas las
+-- conexiones que este script creo. No hay vuelta atras sin rejoin.
+UserInputService.InputBegan:Connect(function(input, gameProcessed)
+	if gameProcessed then
+		return
+	end
+
+	if input.KeyCode == Enum.KeyCode.X then
+		enabled = false
+		destroyVelocity()
+		if screenGui then
+			screenGui:Destroy()
+		end
+		print("[NPCPath] Kill switch (X): script destruido por completo")
+		script:Destroy()
+	end
+end)
+
+UserInputService.InputBegan:Connect(function(input, gameProcessed)
+	if gameProcessed then
+		return
+	end
+
+	-- K = mostrar/ocultar GUI
+	if input.KeyCode == Enum.KeyCode.K then
+		panel.Visible = not panel.Visible
+	end
+end)
+
+hideButton.MouseButton1Click:Connect(function()
+	panel.Visible = false
+end)
+
+-- ==================== Draggable ====================
+
+local dragging = false
+local dragStart = nil
+local startPos = nil
+
+titleBar.InputBegan:Connect(function(input)
+	if input.UserInputType == Enum.UserInputType.MouseButton1
+		or input.UserInputType == Enum.UserInputType.Touch then
+		dragging = true
+		dragStart = input.Position
+		startPos = panel.Position
+	end
+end)
+
+UserInputService.InputChanged:Connect(function(input)
+	if dragging
+		and (input.UserInputType == Enum.UserInputType.MouseMovement
+			or input.UserInputType == Enum.UserInputType.Touch) then
+
+		local delta = input.Position - dragStart
+
+		panel.Position = UDim2.new(
+			startPos.X.Scale,
+			startPos.X.Offset + delta.X,
+			startPos.Y.Scale,
+			startPos.Y.Offset + delta.Y
+		)
+	end
+end)
+
+UserInputService.InputEnded:Connect(function(input)
+	if input.UserInputType == Enum.UserInputType.MouseButton1
+		or input.UserInputType == Enum.UserInputType.Touch then
+		dragging = false
+	end
+end)
 resetKnob.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
 resetKnob.BorderSizePixel = 0
 resetKnob.Parent = resetBtn
