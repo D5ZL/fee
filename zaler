@@ -117,7 +117,18 @@ mark("sprint")
 
 -- Modulo Icon (TopbarPlus) para controlar el boton AutoAttack de la topbar
 local iconOk, IconLib = pcall(function()
-	return require(game:GetService("ReplicatedStorage"):WaitForChild("Icon"))
+	-- NOTA: WaitForChild SIN timeout espera para siempre. Si este place no
+	-- tiene el modulo Icon en ReplicatedStorage (p.ej. una copia del juego
+	-- sin el modulo), el script entero quedaba congelado AQUI sin ningun
+	-- error: la GUI nunca se creaba y parecia que el script "no corria".
+	-- Con timeout: si falta Icon, seguimos sin el boton de topbar (IconLib
+	-- = nil) pero TODO lo demas del script funciona con normalidad.
+	local icon = game:GetService("ReplicatedStorage"):WaitForChild("Icon", 10)
+	if not icon then
+		warn("[NPCPath] ReplicatedStorage.Icon no encontrado en 10s: boton AutoAttack de topbar desactivado")
+		return nil
+	end
+	return require(icon)
 end)
 if not iconOk then
 	IconLib = nil
