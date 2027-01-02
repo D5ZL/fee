@@ -1196,8 +1196,9 @@ local CONFIG = {
 	-- la tecla Q (ataque) cada 0.6s (cooldown del ataque): 0.1s en el
 	-- suelo junto al NPC (la Q se pulsa al entrar en la fase) y 0.5s a
 	-- 30 studs sobre el NPC mientras dura el cooldown
-	ATTACK_GROUND_TIME = 0.3,   -- segundos en el suelo junto al NPC (ventana de golpe)
-	ATTACK_AIR_TIME = 0.3,      -- segundos suspendido sobre el NPC (cooldown del ataque)
+	ATTACK_PRE_TIME = 0.1,   -- segundos en el suelo ANTES de pulsar Q
+	ATTACK_POST_TIME = 0.1,  -- segundos en el suelo TRAS pulsar Q (el golpe conecta aqui)
+	ATTACK_AIR_TIME = 0.4,   -- segundos a 30 studs sobre el NPC (cooldown del ataque)
 	ATTACK_CYCLE_HEIGHT = 30,   -- studs por encima del NPC en la fase aerea
 	-- Auto Carry (solicitar carry al amigo seleccionado en la UI)
 	CARRY_HEIGHT = 30,          -- studs por encima del amigo donde se coloca
@@ -2988,10 +2989,10 @@ end)
 
 local attackCycle = {
 	engaged = false, -- true mientras el ciclo controla la posicion del jugador
-	phase = nil,     -- "down" (en el suelo) | "up" (suspendido) | nil
+	phase = nil,     -- "pre" (suelo, espera) | "attack" (suelo, Q pulsada) | "up" (aire) | nil
 	phaseEnd = 0,    -- timestamp del fin de la fase actual
-	qDownSent = false, -- true cuando la Q ya se pulso en esta fase "down"
-	qUpSent = false,   -- true cuando la Q ya se solto en esta fase "down"
+	qDownSent = false, -- true cuando la Q ya se pulso
+	qUpSent = false,   -- true cuando la Q ya se solto
 }
 
 -- Pulsar/soltar la tecla Q (ataque del juego) via VirtualInputManager,
@@ -3011,27 +3012,28 @@ end
 local function runAttackCycle(hrp, humanoid, npcRoot)
 	local now = os.clock()
 
-	if attackCycle.phase == "down" then
-		-- En el suelo junto al NPC: pulsar Q en cuanto entra la fase
-		-- (el golpe sale YA, con el jugador en el suelo)
+	if attackCycle.phase == "pre" then
+		-- En el suelo junto al NPC, esperando para pulsar Q
 		teleportTo(hrp, humanoid, npcRoot.Position)
-		if not attackCycle.qDownSent then
+		if now >= attackCycle.phaseEnd then
+			-- Pulsar Q: el golpe sale con el jugador en el suelo
+			attackCycle.phase = "attack"
+			attackCycle.phaseEnd = now + CONFIG.ATTACK_POST_TIME
 			attackCycle.qDownSent = true
+			attackCycle.qUpSent = false
 			pressAttackKey(true)
-		elseif not attackCycle.qUpSent then
+		end
+	elseif attackCycle.phase == "attack" then
+		-- Q pulsada: soltarla y quedarse en el suelo mientras conecta
+		teleportTo(hrp, humanoid, npcRoot.Position)
+		if attackCycle.qDownSent and not attackCycle.qUpSent then
 			attackCycle.qUpSent = true
 			pressAttackKey(false)
 		end
 		if now >= attackCycle.phaseEnd then
-			-- Soltar Q por si quedo pulsada y subir
-			if attackCycle.qDownSent and not attackCycle.qUpSent then
-				attackCycle.qUpSent = true
-				pressAttackKey(false)
-			end
+			-- Subir: empieza el cooldown del ataque
 			attackCycle.phase = "up"
 			attackCycle.phaseEnd = now + CONFIG.ATTACK_AIR_TIME
-			attackCycle.qDownSent = false
-			attackCycle.qUpSent = false
 			teleportTo(hrp, humanoid, npcRoot.Position
 				+ Vector3.new(0, CONFIG.ATTACK_CYCLE_HEIGHT, 0))
 		end
@@ -3040,9 +3042,9 @@ local function runAttackCycle(hrp, humanoid, npcRoot)
 		teleportTo(hrp, humanoid, npcRoot.Position
 			+ Vector3.new(0, CONFIG.ATTACK_CYCLE_HEIGHT, 0))
 		if now >= attackCycle.phaseEnd then
-			-- Bajar INMEDIATAMENTE: la Q de este golpe sale al instante
-			attackCycle.phase = "down"
-			attackCycle.phaseEnd = now + CONFIG.ATTACK_GROUND_TIME
+			-- Bajar: empieza la espera previa a la siguiente Q
+			attackCycle.phase = "pre"
+			attackCycle.phaseEnd = now + CONFIG.ATTACK_PRE_TIME
 			attackCycle.qDownSent = false
 			attackCycle.qUpSent = false
 			teleportTo(hrp, humanoid, npcRoot.Position)
@@ -3511,9 +3513,9 @@ RunService.Heartbeat:Connect(function(dt)
 	if cycleConditions and (attackCycle.engaged or dist <= CONFIG.ARRIVE_DISTANCE) then
 		attackCycle.engaged = true
 		if attackCycle.phase == nil then
-			-- Primer enganche: arrancar en el suelo (la Q sale al instante)
-			attackCycle.phase = "down"
-			attackCycle.phaseEnd = os.clock() + CONFIG.ATTACK_GROUND_TIME
+			-- Primer enganche: arrancar en el suelo, en la espera previa a la Q
+			attackCycle.phase = "pre"
+			attackCycle.phaseEnd = os.clock() + CONFIG.ATTACK_PRE_TIME
 			attackCycle.qDownSent = false
 			attackCycle.qUpSent = false
 		end
