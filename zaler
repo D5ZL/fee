@@ -3936,7 +3936,6 @@ offsetConfirmBtn.MouseButton1Click:Connect(function()
 	end
 	offsetFeedback.Text = "Guardado"
 	offsetFeedback.TextColor3 = Color3.fromRGB(120, 200, 120)
-	-- Imprimir los valores exactos en el output para copiarlos al codigo
 	print(string.format(
 		"[OffsetsY] imperialrex=%s rex=%s raptor=%s carno=%s spino=%s",
 		VERTICAL_OFFSETS.imperialrex,
