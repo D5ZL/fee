@@ -1695,7 +1695,7 @@ local function getNPCVerticalOffset(npc)
 		or string.match(name, "spino$") then
 		return -11
 	end
-	return -10
+	return -15
 end
 
 local function isNPCLowHealth(npc)
