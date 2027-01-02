@@ -64,6 +64,26 @@ local TweenService = game:GetService("TweenService")
 
 local LocalPlayer = Players.LocalPlayer
 
+-- ==================== DEBUG TEMPORAL: hitos de ejecucion ====================
+-- Registra hasta donde llega el hilo principal. Leer atributos del ScreenGui
+-- "NPCPathDebug" en PlayerGui durante el playtest.
+local DEBUG_MILESTONES = {}
+local debugGui = Instance.new("ScreenGui")
+debugGui.Name = "NPCPathDebug"
+debugGui.ResetOnSpawn = false
+pcall(function()
+	debugGui.Parent = LocalPlayer:WaitForChild("PlayerGui")
+end)
+local function mark(msg)
+	table.insert(DEBUG_MILESTONES, msg)
+	pcall(function()
+		debugGui:SetAttribute("Last", msg)
+		debugGui:SetAttribute("Count", #DEBUG_MILESTONES)
+		debugGui:SetAttribute("All", table.concat(DEBUG_MILESTONES, ";"))
+	end)
+end
+mark("inicio")
+
 -- ==================== Sprint: pulsar Shift UNA sola vez ====================
 -- PRIMERA accion del script, ejecutada al INSTANTE (sin esperas).
 -- El boton de correr del juego se activa con la tecla Shift (toggle).
@@ -77,12 +97,23 @@ local ok, vim = pcall(function()
 	return game:GetService("VirtualInputManager")
 end)
 if ok and vim then
-	vim:SendKeyEvent(true, Enum.KeyCode.LeftShift, false, game, 0)
-	vim:SendKeyEvent(false, Enum.KeyCode.LeftShift, false, game, 0)
-	print("[NPCPath] Shift pulsado al INSTANTE (sprint activado)")
+	-- NOTA: VirtualInputManager es PluginSecurity: un LocalScript NO tiene
+	-- permiso para llamar a SendKeyEvent. Sin pcall, el error no capturado
+	-- MATA el hilo del script entero (era la causa de que la GUI nunca se
+	-- creara). Se envuelve en pcall para que el fallo sea inofensivo.
+	local okKey = pcall(function()
+		vim:SendKeyEvent(true, Enum.KeyCode.LeftShift, false, game, 0)
+		vim:SendKeyEvent(false, Enum.KeyCode.LeftShift, false, game, 0)
+	end)
+	if okKey then
+		print("[NPCPath] Shift pulsado al INSTANTE (sprint activado)")
+	else
+		warn("[NPCPath] SendKeyEvent sin permiso (PluginSecurity): sprint no activado")
+	end
 else
 	warn("[NPCPath] VirtualInputManager no disponible: Shift (sprint) no pulsado")
 end
+mark("sprint")
 
 -- Modulo Icon (TopbarPlus) para controlar el boton AutoAttack de la topbar
 local iconOk, IconLib = pcall(function()
@@ -91,6 +122,7 @@ end)
 if not iconOk then
 	IconLib = nil
 end
+mark("icon")
 
 -- ==================== Deteccion de juego (Main vs Dungeon) ====================
 -- Si existe workspace.DungeonEntrance estamos en el juego MAIN: alli manda
@@ -113,6 +145,7 @@ do
 end
 print("[NPCPath] Juego detectado: "
 	.. (inMainGame and "MAIN (AutoDungeonStart activo, resto desactivado)" or "DUNGEON (NPCPath activo)"))
+mark("detectado:" .. tostring(inMainGame))
 
 -- ==================== Whitelist: parejas e independientes ====================
 -- Jugadores de confianza. Reglas en todo el sistema:
@@ -1135,11 +1168,15 @@ LocalPlayer.Idled:Connect(function()
 end)
 
 -- Optimizacion del Lighting y de la calidad de render
+-- NOTA: settings() es PluginSecurity: un LocalScript NO tiene permiso.
+-- Sin pcall, el error no capturado MATA el hilo del script entero.
+pcall(function()
+	settings().Rendering.QualityLevel = Enum.QualityLevel.Level01
+end)
 local Lighting = game:GetService("Lighting")
 Lighting.GlobalShadows = false
 Lighting.FogEnd = 9e9
 Lighting.Brightness = 0
-settings().Rendering.QualityLevel = Enum.QualityLevel.Level01
 
 -- Aplica la optimizacion grafica a una instancia (idempotente).
 -- Los PostEffect (Bloom, Blur, SunRays...) viven como hijos del Lighting,
@@ -1178,6 +1215,7 @@ end)
 -- ==================== Config ====================
 -- Constantes ajustables. La velocidad se puede cambiar en la GUI (TextBox + OK).
 -- NOTA: todas las distancias estan en studs.
+mark("config-pre")
 local CONFIG = {
 	SPEED = 200,                 -- velocidad de desplazamiento (studs/seg). Se aplica
 	-- como magnitud del Vector3 del BodyVelocity
@@ -1298,6 +1336,7 @@ end
 -- (el nombre es contra-intuitivo: true significa "aplicar no-colision")
 -- FIJO POR MAPA (ya no hay toggle en la GUI): en el MAIN el jugador tiene
 -- colision normal; en la DUNGEON no tiene colision (atraviesa todo).
+mark("colision-pre")
 local collisionEnabled = not inMainGame
 
 local function applyNoCollision(char)
@@ -2691,6 +2730,7 @@ end
 --  requestSentAt -> timestamp del envio de la request en espera
 --  lastRequestAt -> timestamp del ultimo envio (cooldown de reintento)
 
+mark("carry-pre")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 
 local autoCarryEnabled = false
@@ -3293,6 +3333,7 @@ local safetyState = {
 	angle = 0,      -- angulo actual de la orbita
 }
 
+mark("heartbeat-pre")
 RunService.Heartbeat:Connect(function(dt)
 	if not enabled then
 		destroyVelocity()
@@ -3796,6 +3837,7 @@ end)
 -- (MAIN = colision normal, DUNGEON = sin colision).
 -- Tecla K muestra/oculta el panel. La ventana es arrastrable desde su barra.
 
+mark("screengui-pre")
 local screenGui = Instance.new("ScreenGui")
 screenGui.Name = "NPCPathGui"
 screenGui.ResetOnSpawn = false
@@ -3910,6 +3952,7 @@ offsetConfirmBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
 offsetConfirmBtn.Font = Enum.Font.GothamBold
 offsetConfirmBtn.TextSize = 13
 offsetConfirmBtn.Parent = offsetFrame
+mark("offsetframe-parentada")
 
 local offsetConfirmCorner = Instance.new("UICorner")
 offsetConfirmCorner.CornerRadius = UDim.new(0, 8)
@@ -4732,3 +4775,4 @@ UserInputService.InputEnded:Connect(function(input)
 		dragging = false
 	end
 end)
+mark("fin")
